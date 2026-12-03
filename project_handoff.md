@@ -1,5 +1,15 @@
 # 项目交接说明 — superagent-android
 
+## 2026-12-03 独立仓库建立
+
+- 本目录已 `git init`（分支 `main`），首个提交 `754c823`：154 个文件、41,636 行，是此前无版本控制的全部源码。没有远端，尚未推送。
+- 入库内容：`app/`（142 个文件）、`project_handoff.md`、`settings.gradle.kts`、`gradle.properties`、`.gitignore`、`.gitattributes`、中英文 `README.md` 与 `README.en.md`、GPL-3.0-or-later 的 `LICENSE`、Gradle 8.11.1 wrapper。
+- `.gitignore` 扩到覆盖 `.tmp/`、`.tmp-*`、探测脚本、`*.apk` 和 Android Studio 文件；这些文件仍在磁盘上，只是不入库。
+- 仓库级 git 身份设为 `imx123 <96425710+imx123@users.noreply.github.com>`，全局未配置。
+- 本轮没有跑 Gradle 构建：wrapper 由本机 Gradle 8.11.1 生成，下载地址与本机缓存一致。最近一次主机测试报告是 18:52 的 476 项通过，早于本次改动。
+- 第三方 NOTICE（`cc.noharry:agent-runtime`）仍待复核。
+- 下一步：建远端私有仓库并推送。线格式与 ADR 在控制面仓库的 `docs/roadmap/android-native/`。
+
 ## 2026-12-03 Phase 5B 原生记忆闭环
 
 - 「节点连接 → 记忆」支持用户确认声明、复制安装公钥和提交已有外部观察处置记录。声明用 Android Keystore 的 P-256 密钥签名，连线前也可落盘。节点服务重连后优先查原意图的回执，候选交由控制面现有审核流程处理。
