@@ -1,0 +1,46 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <application>
+        <activity
+            android:name=".debug.LocalTaskDebugActivity"
+            android:enabled="${showStandardLaunchers}"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <!--
+            The user entry of the acceptance of a node without a USB cable.
+            The screen is exported so the launcher shows it, but it carries no other intent
+            filter and it reads no extra: the pairing code is pasted by the user and the run
+            only starts when the user taps the button. The password field masks the code and the
+            result can be shared as a screenshot.
+        -->
+        <activity
+            android:name=".debug.acceptance.AcceptanceActivity"
+            android:enabled="${showAcceptanceLauncher}"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden"
+            android:exported="true"
+            android:importantForAutofill="no"
+            android:label="节点验收"
+            android:launchMode="singleTop"
+            android:windowSoftInputMode="adjustResize">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <!--
+            Debug only control surface of the node connection, reachable from adb shell.
+            The dump permission and the shell uid check inside the provider keep it out of
+            the reach of every other app on the device.
+        -->
+        <provider
+            android:name=".debug.NodeAdbProvider"
+            android:authorities="${applicationId}.adb"
+            android:exported="true"
+            android:permission="android.permission.DUMP" />
+    </application>
+</manifest>

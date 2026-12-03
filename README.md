@@ -1,0 +1,45 @@
+# superagent-android
+
+Personal Super-agent 的 Android 副节点。手机主动连接桌面控制面，接收派工并执行 Worker 回合，同时提供原生权限同步和本地记忆。
+
+English: [README.en.md](README.en.md)
+
+## 状态
+
+开发中。已完成到 Phase 5B（原生记忆闭环）；真机上的 Keystore、移动数据经 Tailscale、JobScheduler 和系统重建服务仍待验收。逐轮记录见 [project_handoff.md](project_handoff.md)。
+
+## 与控制面仓库的关系
+
+- 控制面和节点协议在 `superagent` 仓库（TypeScript 的 DSH bundle）。
+- 线格式、ADR 和验收决策在控制面仓库的 `docs/roadmap/android-native/`。
+- 本仓库只放 Android 实现、测试和交接记录。改动协议时，两边都要记录对方的提交。
+
+## 构建
+
+需要 JDK 17 和 Android SDK（compileSdk 36）。仓库带 Gradle wrapper，依赖仓库使用阿里云镜像（见 `settings.gradle.kts`）。
+
+```bash
+./gradlew :app:assembleDebug :app:testDebugUnitTest
+```
+
+调试包的包名是 `superagent.android.debug`。加 `-PsuperagentAcceptance=true` 构建独立验收包，包名 `superagent.android.acceptance`。
+
+## 目录
+
+| 路径 | 内容 |
+| --- | --- |
+| `app/src/main/kotlin/superagent/android/node/` | 节点连接、命令与事件、令牌交换 |
+| `app/src/main/kotlin/superagent/android/worker/` | Worker 运行时、模型路由、报告与回执 |
+| `app/src/main/kotlin/superagent/android/permission/`、`policy/` | 权限同步、逐会话策略与电话使用网关 |
+| `app/src/main/kotlin/superagent/android/memory/` | 记忆候选上行、已审核记忆下行与 FTS5 检索 |
+| `app/src/main/kotlin/superagent/android/local/` | 本地任务与定时触发 |
+| `app/src/debug/`、`app/src/testDebug/` | 调试入口与主机测试 |
+| `project_handoff.md` | 逐轮交接与验收记录 |
+
+## 第三方依赖
+
+`cc.noharry:agent-runtime`、`com.squareup.okhttp3:okhttp`、`androidx.sqlite:sqlite-bundled`、`junit:junit`，版本见 `app/build.gradle.kts`。正式 NOTICE 待在集成时复核。
+
+## 许可证
+
+GPL-3.0-or-later，见 [LICENSE](LICENSE)。

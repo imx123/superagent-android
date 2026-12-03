@@ -1,0 +1,45 @@
+# superagent-android
+
+The Android secondary node of Personal Super-agent. The phone dials out to the desktop control plane, receives assignments and runs Worker turns, and adds native permission sync and local memory.
+
+中文: [README.md](README.md)
+
+## Status
+
+In development. Phase 5B (the native memory loop) is done; Keystore on a real device, mobile data over Tailscale, JobScheduler and system-driven service restart are still to be verified. See [project_handoff.md](project_handoff.md) for the per-round records.
+
+## Relation to the control-plane repository
+
+- The control plane and the node protocol live in the `superagent` repository (a TypeScript DSH bundle).
+- Wire formats, ADRs and acceptance decisions live in `docs/roadmap/android-native/` of that repository.
+- This repository holds the Android implementation, its tests and the handoff records. When the protocol changes, record the other side's commit on both sides.
+
+## Build
+
+JDK 17 and the Android SDK (compileSdk 36) are required. The repository ships a Gradle wrapper; dependencies resolve through Aliyun mirrors (see `settings.gradle.kts`).
+
+```bash
+./gradlew :app:assembleDebug :app:testDebugUnitTest
+```
+
+The debug package is `superagent.android.debug`. Add `-PsuperagentAcceptance=true` for the standalone acceptance package `superagent.android.acceptance`.
+
+## Layout
+
+| Path | Contents |
+| --- | --- |
+| `app/src/main/kotlin/superagent/android/node/` | Node connection, commands and events, token exchange |
+| `app/src/main/kotlin/superagent/android/worker/` | Worker runtime, model routing, report and receipt outboxes |
+| `app/src/main/kotlin/superagent/android/permission/`, `policy/` | Permission sync, per-session policy and the phone-use gateway |
+| `app/src/main/kotlin/superagent/android/memory/` | Candidate uplink, approved-memory downlink and FTS5 search |
+| `app/src/main/kotlin/superagent/android/local/` | Local tasks and scheduled triggers |
+| `app/src/debug/`, `app/src/testDebug/` | Debug entry points and host tests |
+| `project_handoff.md` | Per-round handoff and acceptance records |
+
+## Third-party dependencies
+
+`cc.noharry:agent-runtime`, `com.squareup.okhttp3:okhttp`, `androidx.sqlite:sqlite-bundled` and `junit:junit`; see `app/build.gradle.kts` for the versions. The formal NOTICE is still to be reviewed at integration.
+
+## License
+
+GPL-3.0-or-later, see [LICENSE](LICENSE).

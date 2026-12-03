@@ -1,0 +1,116 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
+    <!--
+        The normal permission of the platform for a job that survives a restart of the device.
+        The job of a local trigger is persisted with it, so a scheduled trigger is not lost
+        when the device reboots. No exact alarm and no accessibility privilege is asked for.
+    -->
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+
+    <!--
+        The visibility of the apps of the device. The phone use of this build asks the platform
+        for the real identity of one app at a time, so the launcher apps are declared here
+        instead of asking for the permission that would show every app of the device.
+    -->
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.LAUNCHER" />
+        </intent>
+    </queries>
+
+    <application
+        android:allowBackup="false"
+        android:label="Superagent Android"
+        android:theme="@android:style/Theme.Material.Light.NoActionBar"
+        android:usesCleartextTraffic="false">
+
+        <activity
+            android:name=".node.NodeConnectionActivity"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden"
+            android:exported="true"
+            android:importantForAutofill="no"
+            android:label="节点连接"
+            android:launchMode="singleTop"
+            android:windowSoftInputMode="adjustResize" />
+
+        <activity-alias
+            android:name=".node.NodeConnectionLauncher"
+            android:enabled="${showStandardLaunchers}"
+            android:exported="true"
+            android:label="节点连接"
+            android:targetActivity=".node.NodeConnectionActivity">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
+
+        <!--
+            The private screen of the policy of this device. It is not exported and it takes no
+            parameter from the intent that opens it, so the only way into the policy is the
+            code of this app. The window carries FLAG_SECURE, so the screen never appears in a
+            picture of the recents or in a screenshot of the user.
+        -->
+        <activity
+            android:name=".policy.PolicyManagementActivity"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden"
+            android:excludeFromRecents="true"
+            android:exported="false"
+            android:label="权限管理"
+            android:launchMode="singleTop"
+            android:windowSoftInputMode="adjustResize" />
+
+        <!--
+            The private screen of the memory candidates of this device.
+
+            It is not exported and it declares no intent filter, so no other app can open it and
+            no intent of the system can approve a statement: the statement is signed only after
+            the person has seen its text and its scope and has pressed the button that confirms
+            it. The release build protects the window from a screenshot, the same way the screen
+            of the policy does.
+        -->
+        <activity
+            android:name=".memory.candidate.MemoryCandidateActivity"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden"
+            android:excludeFromRecents="true"
+            android:exported="false"
+            android:label="记忆"
+            android:launchMode="singleTop"
+            android:windowSoftInputMode="adjustResize" />
+
+        <activity
+            android:name=".memory.downlink.ApprovedMemoryActivity"
+            android:exported="false"
+            android:label="已审核记忆"
+            android:windowSoftInputMode="adjustResize" />
+
+        <service
+            android:name=".node.NodeConnectionService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse"
+            android:stopWithTask="false">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="User enabled personal device node: the user turned on a device agent that keeps a secure outbound TLS connection to the control plane, waits for control plane work and can be stopped from the persistent notification." />
+        </service>
+
+        <!--
+            The headless entry of the timed local work of this device.
+
+            The platform starts the service and it binds the job to it, so the service is not
+            exported and it carries the permission of the platform. The service never starts a
+            foreground service of its own and it never shows a notification.
+        -->
+        <service
+            android:name=".local.LocalTriggerJobService"
+            android:exported="false"
+            android:permission="android.permission.BIND_JOB_SERVICE" />
+    </application>
+</manifest>

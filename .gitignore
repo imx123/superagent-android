@@ -1,0 +1,30 @@
+# Gradle
+.gradle/
+.gradle-user-home/
+.kotlin/
+
+# Android SDK home and machine-local settings
+.android-user/
+local.properties
+
+# Build outputs
+**/build/
+*.apk
+*.aab
+
+# Android Studio / IntelliJ
+.idea/
+*.iml
+captures/
+.externalNativeBuild/
+.cxx/
+
+# Local probes and scratch output
+.tmp/
+.tmp-*
+_probe.js
+.fetch_ref.py
+.ref_fetch.js
+.ref_reader.js
+ref_reader.js
+.gitignore.bak
