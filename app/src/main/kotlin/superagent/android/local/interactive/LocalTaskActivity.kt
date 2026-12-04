@@ -368,7 +368,7 @@ class LocalTaskActivity : Activity() {
                 renderTool()
             }
             .create()
-        if (!BuildConfig.DEBUG) dialog.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        if (BuildConfig.PROTECT_SENSITIVE_WINDOWS) dialog.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         dialog.show()
     }
 
@@ -445,7 +445,7 @@ class LocalTaskActivity : Activity() {
         settingsToggle.text = if (settingsVisible) "收起模型设置" else "模型设置"
         // The settings carry a secret field, so the release build protects the window from a
         // screenshot while they are open. The debug build never sets the flag.
-        if (!BuildConfig.DEBUG) {
+        if (BuildConfig.PROTECT_SENSITIVE_WINDOWS) {
             if (settingsVisible) {
                 window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
             } else {

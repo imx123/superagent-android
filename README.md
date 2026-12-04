@@ -16,13 +16,13 @@ English: [README.en.md](README.en.md)
 
 ## 构建
 
-需要 JDK 17 和 Android SDK（compileSdk 36）。仓库带 Gradle wrapper，依赖仓库使用阿里云镜像（见 `settings.gradle.kts`）。
+需要 JDK 17 和 Android SDK 37。仓库使用 Gradle 9.3.1，依赖优先从阿里云镜像获取（见 `settings.gradle.kts`）。
 
 ```bash
 ./gradlew :app:assembleDebug :app:testDebugUnitTest
 ```
 
-调试包的包名是 `superagent.android.debug`。加 `-PsuperagentAcceptance=true` 构建独立验收包，包名 `superagent.android.acceptance`。
+调试包的包名是 `superagent.android.debug`。加 `-PsuperagentAcceptance=true` 构建独立验收包，包名 `superagent.android.acceptance`。12/10 候选可用 `./gradlew :app:assembleTrial` 构建独立试用包，见 [Android 17 试用指南](TRIAL-ANDROID-17.zh-CN.md)。
 
 ## 目录
 

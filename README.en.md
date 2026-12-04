@@ -16,13 +16,13 @@ In development. Phase 6 passed 767 Android JVM tests on a Windows host. Device a
 
 ## Build
 
-JDK 17 and the Android SDK (compileSdk 36) are required. The repository ships a Gradle wrapper; dependencies resolve through Aliyun mirrors (see `settings.gradle.kts`).
+JDK 17 and Android SDK 37 are required. The repository uses Gradle 9.3.1 and checks the Aliyun dependency mirrors first (see `settings.gradle.kts`).
 
 ```bash
 ./gradlew :app:assembleDebug :app:testDebugUnitTest
 ```
 
-The debug package is `superagent.android.debug`. Add `-PsuperagentAcceptance=true` for the standalone acceptance package `superagent.android.acceptance`.
+The debug package is `superagent.android.debug`. Add `-PsuperagentAcceptance=true` for the standalone acceptance package `superagent.android.acceptance`. Run `./gradlew :app:assembleTrial` to build the separate 12/10 trial package. See the [Android 17 trial guide](TRIAL-ANDROID-17.zh-CN.md).
 
 ## Layout
 

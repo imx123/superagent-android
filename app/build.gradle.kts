@@ -14,6 +14,7 @@ android {
         targetSdk = 37
         versionCode = if (acceptanceBuild) 6 else 2
         versionName = "0.2.0-trial"
+        buildConfigField("boolean", "PROTECT_SENSITIVE_WINDOWS", "true")
         manifestPlaceholders["showStandardLaunchers"] = "true"
     }
 
@@ -26,11 +27,13 @@ android {
             initWith(getByName("release"))
             applicationIdSuffix = ".trial"
             isDebuggable = false
+            buildConfigField("boolean", "PROTECT_SENSITIVE_WINDOWS", "false")
             matchingFallbacks += listOf("release")
             manifestPlaceholders["showStandardLaunchers"] = "true"
             manifestPlaceholders["showAcceptanceLauncher"] = "false"
         }
         debug {
+            buildConfigField("boolean", "PROTECT_SENSITIVE_WINDOWS", "false")
             applicationIdSuffix = if (acceptanceBuild) ".acceptance" else ".debug"
             manifestPlaceholders["showStandardLaunchers"] = (!acceptanceBuild).toString()
             manifestPlaceholders["showAcceptanceLauncher"] = acceptanceBuild.toString()

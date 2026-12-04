@@ -8,6 +8,7 @@ import android.os.Handler
 import android.os.Looper
 import android.view.View
 import android.view.WindowManager
+import superagent.android.BuildConfig
 import android.widget.*
 import kotlinx.serialization.json.*
 import java.text.DateFormat
@@ -48,7 +49,7 @@ class PhoneTaskActivity:StepBackActivity() {
     private fun installation()=MemoryInstallationStore.open(this).read()?:error("先在「安装公钥登记」生成并登记安装公钥。")
     private fun identity(n:NodeEnrollment)=listOf(n.nodeId,n.endpoint.trimEnd('/'),n.tlsFingerprint.orEmpty(),installation().installationId,installation().keyId).joinToString("\n")
     override fun onCreate(state:Bundle?){super.onCreate(state)
-        window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        if (BuildConfig.PROTECT_SENSITIVE_WINDOWS) window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         sources=PhoneSources(applicationContext)
         val scroll=ScrollView(this)
         column=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL;setPadding(dp(18),dp(16),dp(18),dp(24));filterTouchesWhenObscured=true}
@@ -99,7 +100,18 @@ class PhoneTaskActivity:StepBackActivity() {
               confirm("仅选这一条标题",d.packageName+"\n"+t+"\n尚未外发；最终预览可取消。","加入本次预览"){selectedTitles.add(d.localKey);say("已选 "+selectedTitles.size+" 条公开标题。")}
           }.setNegativeButton("取消",null).create();protect(dialog)
     }
-    private fun protect(d:AlertDialog){confirming=true;d.setOnDismissListener{confirming=false};d.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE);d.show();d.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE);d.getButton(AlertDialog.BUTTON_POSITIVE)?.filterTouchesWhenObscured=true}
+    private fun protect(dialog: AlertDialog) {
+        confirming = true
+        dialog.setOnDismissListener { confirming = false }
+        if (BuildConfig.PROTECT_SENSITIVE_WINDOWS) {
+            dialog.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        }
+        dialog.show()
+        if (BuildConfig.PROTECT_SENSITIVE_WINDOWS) {
+            dialog.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        }
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE)?.filterTouchesWhenObscured = true
+    }
     private fun confirm(title:String,message:String,yes:String,act:()->Unit){
         val whenShown=epoch
         val d=AlertDialog.Builder(this).setTitle(title).setMessage(message).setNegativeButton("取消",null).setPositiveButton(yes){_,_->if(visible&&epoch==whenShown&&!busy)act()}.create();protect(d)
