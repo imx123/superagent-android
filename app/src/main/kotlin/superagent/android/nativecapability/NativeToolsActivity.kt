@@ -54,7 +54,6 @@ class NativeToolsActivity : Activity() {
     private lateinit var eventEnd: EditText
     private lateinit var eventStatus: TextView
     private lateinit var notificationStatus: TextView
-    private lateinit var notificationList: LinearLayout
     private lateinit var notificationDigest: TextView
     private lateinit var resourceStatus: TextView
     private lateinit var resourceList: LinearLayout
@@ -192,8 +191,9 @@ class NativeToolsActivity : Activity() {
         addHeading("三、通知监听（NotificationListenerService）")
         notificationStatus = addLabel("")
         addButton("打开系统的通知使用权设置") { openNotificationListenerSettings() }
-        addButton("刷新可选应用") { renderNotificationApps() }
-        notificationList = addColumn()
+        addButton("选择通知应用（支持搜索应用名或包名）") {
+            startActivity(Intent(this, NotificationAppPickerActivity::class.java))
+        }
         addButton("清空本机摘要") {
             HostNotificationListenerState.clear()
             renderNotifications()
@@ -439,24 +439,6 @@ class NativeToolsActivity : Activity() {
                     "${if (digest.hasText) "有文本" else "无文本"}"
             }
             .ifEmpty { "暂无摘要。服务未连接或所选应用没有通知。" }
-    }
-
-    private fun renderNotificationApps() {
-        notificationList.removeAllViews()
-        val selected = store.notificationPackages()
-        launchableApps().forEach { app ->
-            notificationList.addView(Button(this).apply {
-                val chosen = app.packageName in selected
-                text = if (chosen) "取消 ${app.label}" else "选定 ${app.label}"
-                setOnClickListener {
-                    val next = if (chosen) selected - app.packageName else selected + app.packageName
-                    store.setNotificationPackages(next)
-                    HostNotificationListenerState.clear()
-                    renderNotificationApps()
-                    renderNotifications()
-                }
-            })
-        }
     }
 
     private fun notificationListenerEnabled(): Boolean = runCatching {

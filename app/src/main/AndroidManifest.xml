@@ -157,6 +157,11 @@
             protects the window from a screenshot. The debug build never sets the flag.
         -->
         <activity
+            android:name=".nativecapability.NotificationAppPickerActivity"
+            android:exported="false"
+            android:windowSoftInputMode="adjustResize" />
+
+        <activity
             android:name=".nativecapability.NativeToolsActivity"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden"
             android:excludeFromRecents="true"
