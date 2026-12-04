@@ -1,98 +1,163 @@
 package superagent.android.nativecapability
 
-import android.app.Activity
 import android.os.Bundle
-import android.text.Editable
-import android.text.TextWatcher
-import android.view.View
-import android.view.ViewGroup
-import android.view.WindowManager
-import android.widget.BaseAdapter
-import android.widget.CheckBox
-import android.widget.EditText
-import android.widget.LinearLayout
-import android.widget.ListView
-import android.widget.TextView
-import superagent.android.BuildConfig
+import androidx.activity.compose.setContent
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import superagent.android.phone.TrialActivity
+import superagent.android.phone.TrialTheme
 
-/** Foreground-only settings screen. App discovery never grants anything by itself. */
-class NotificationAppPickerActivity : Activity() {
+/** The full launcher-visible catalog stays on the device and cannot grant itself permission. */
+class NotificationAppPickerActivity : TrialActivity() {
     private val store by lazy { NativeCapabilityStore(this) }
-    private lateinit var search: EditText
-    private lateinit var status: TextView
-    private lateinit var adapter: Rows
-    private var catalog = emptyList<NotificationApp>()
-    private var selected = emptySet<String>()
+    private var refresh by mutableIntStateOf(0)
+    private var selected by mutableStateOf(emptySet<String>())
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        if (BuildConfig.PROTECT_SENSITIVE_WINDOWS) window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
-        val padding = (16 * resources.displayMetrics.density).toInt()
-        adapter = Rows()
-        val root = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(padding, padding, padding, padding)
+        setContent {
+            TrialTheme {
+                var catalog by remember { mutableStateOf<List<NotificationApp>?>(null) }
+                LaunchedEffect(refresh) {
+                    catalog = withContext(Dispatchers.IO) { applicationContext.notificationAppCatalog() }
+                }
+                NotificationAppPicker(
+                    catalog = catalog,
+                    selected = selected,
+                    onBack = ::finish,
+                    onChange = ::change,
+                )
+            }
         }
-        root.addView(TextView(this).apply { text = "选定通知应用"; textSize = 22f })
-        search = EditText(this).apply {
-            hint = "搜索应用名或包名"
-            setSingleLine(true)
-            setText(savedInstanceState?.getString("notificationSearch").orEmpty())
-        }
-        root.addView(search)
-        status = TextView(this)
-        root.addView(status)
-        root.addView(ListView(this).apply { adapter = this@NotificationAppPickerActivity.adapter },
-            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
-        root.isFocusableInTouchMode = true
-        root.requestFocus()
-        setContentView(root)
-        search.addTextChangedListener(object : TextWatcher {
-            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
-            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = render()
-            override fun afterTextChanged(s: Editable?) = Unit
-        })
     }
 
     override fun onResume() {
         super.onResume()
-        catalog = notificationAppCatalog()
-        render()
-    }
-
-    override fun onSaveInstanceState(outState: Bundle) {
-        outState.putString("notificationSearch", search.text.toString())
-        super.onSaveInstanceState(outState)
-    }
-
-    private fun render() {
         selected = store.notificationPackages()
-        adapter.rows = notificationAppRows(catalog, selected, search.text.toString())
-        status.text = "已选 ${selected.size} · ${adapter.rows.size} 个结果"
-        adapter.notifyDataSetChanged()
+        refresh++
     }
 
-    private inner class Rows : BaseAdapter() {
-        var rows = emptyList<NotificationApp>()
-        override fun getCount() = rows.size
-        override fun getItem(position: Int) = rows[position]
-        override fun getItemId(position: Int) = position.toLong()
-        override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
-            val app = getItem(position)
-            return ((convertView as? CheckBox) ?: CheckBox(this@NotificationAppPickerActivity)).apply {
-                setOnCheckedChangeListener(null)
-                text = if (!app.eligible) "${app.packageName}（当前不可用，可取消）"
-                    else "${app.label}\n${app.packageName}"
-                isChecked = app.packageName in selected
-                minHeight = (56 * resources.displayMetrics.density).toInt()
-                setOnCheckedChangeListener { _, checked ->
-                    val current = store.notificationPackages()
-                    val next = updateNotificationSelection(current, app, checked)
-                    if (next != current) {
-                        store.setNotificationPackages(next)
-                        HostNotificationListenerState.clear()
+    private fun change(app: NotificationApp, checked: Boolean) {
+        val current = store.notificationPackages()
+        val next = updateNotificationSelection(current, app, checked)
+        if (next != current) {
+            store.setNotificationPackages(next)
+            HostNotificationListenerState.clear()
+        }
+        selected = next
+    }
+}
+
+@Composable
+private fun NotificationAppPicker(
+    catalog: List<NotificationApp>?,
+    selected: Set<String>,
+    onBack: () -> Unit,
+    onChange: (NotificationApp, Boolean) -> Unit,
+) {
+    var search by rememberSaveable { mutableStateOf("") }
+    val rows = remember(catalog, selected, search) {
+        notificationAppRows(catalog.orEmpty(), selected, search)
+    }
+    Surface(color = MaterialTheme.colorScheme.background) {
+        Column(
+            Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing).padding(horizontal = 20.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            SourcePageHeader("通知应用", onBack)
+            Text("完整应用列表保留在本机。确认发送前，你会看到本次所选应用。",
+                style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            OutlinedTextField(
+                value = search,
+                onValueChange = { search = it },
+                modifier = Modifier.fillMaxWidth(),
+                label = { Text("搜索应用名或包名") },
+                singleLine = true,
+                shape = MaterialTheme.shapes.extraLarge,
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                trailingIcon = {
+                    if (search.isNotEmpty()) TextButton(onClick = { search = "" }) { Text("清除") }
+                },
+            )
+            Text(
+                if (catalog == null) "正在读取可选应用"
+                else "已选 ${selected.size} 个 · ${rows.size} 个结果",
+                style = MaterialTheme.typography.labelLarge,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            if (selected.size > 8) {
+                Text("每次发送最多 8 个 App，请先取消多余的选择。", color = MaterialTheme.colorScheme.error)
+            }
+            if (catalog == null) {
+                CircularProgressIndicator(Modifier.align(Alignment.CenterHorizontally))
+            } else if (rows.isEmpty()) {
+                Text("没有找到匹配的应用。", Modifier.padding(vertical = 16.dp))
+            } else {
+                Surface(
+                    modifier = Modifier.fillMaxWidth().weight(1f, fill = false),
+                    shape = MaterialTheme.shapes.large,
+                    color = MaterialTheme.colorScheme.surface,
+                ) {
+                    LazyColumn(
+                        modifier = Modifier.fillMaxWidth(),
+                        contentPadding = PaddingValues(vertical = 4.dp),
+                    ) {
+                        items(rows, key = { it.packageName }) { app ->
+                            val checked = app.packageName in selected
+                            Row(
+                                modifier = Modifier.fillMaxWidth().heightIn(min = 60.dp)
+                                    .toggleable(checked, role = Role.Checkbox) { onChange(app, it) }
+                                    .padding(horizontal = 14.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            ) {
+                                Checkbox(checked = checked, onCheckedChange = null)
+                                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    Text(app.label, style = MaterialTheme.typography.titleSmall)
+                                    Text(
+                                        if (app.eligible) app.packageName else "当前不可用，可取消此选择",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                            }
+                        }
                     }
-                    render()
                 }
             }
         }
