@@ -25,6 +25,7 @@ import superagent.android.node.NodeTls
 
 /** Uses the Runtime's provider codec with the device's explicit model and TLS policy. */
 internal class AndroidWorkerOpenAiClient(route: AndroidWorkerModelRoute) : ModelClient {
+    init { require(superagent.android.BuildConfig.BUILD_TYPE != "trial" || route.model == "MiniMax-M4") { "试用版只接受 MiniMax-M4" } }
     private val client = OpenAiModelClient(
         apiKeyProvider = { route.apiKey },
         model = route.model,

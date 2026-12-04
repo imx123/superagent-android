@@ -52,7 +52,7 @@ import superagent.android.node.NodeProcess
  * the system, the same way the private screen of the policy does. The debug build does not, so
  * the screen can be looked at and captured while it is developed.
  */
-class MemoryCandidateActivity : Activity() {
+class MemoryCandidateActivity : superagent.android.phone.StepBackActivity() {
 
     /** The signer of the statements of this device. */
     private lateinit var signer: MemoryStatementSigner
@@ -172,8 +172,7 @@ class MemoryCandidateActivity : Activity() {
         }
     }
 
-    @Suppress("DEPRECATION")
-    override fun onBackPressed() {
+    override fun previousStep() {
         if (confirming) {
             // The confirmation page is a step of this screen, so the back button returns to the
             // first page instead of leaving the screen.
@@ -181,7 +180,7 @@ class MemoryCandidateActivity : Activity() {
             showMainPage()
             return
         }
-        super.onBackPressed()
+        finish()
     }
 
     // ------------------------------------------------------------------ pages

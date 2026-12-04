@@ -56,6 +56,12 @@ internal class DeviceCalendarStore(context: Context) {
         return rows
     }
 
+    /** A removed or inaccessible calendar cannot be reported as an empty calendar. */
+    fun readableCalendar(id:Long):Boolean = id>0 && hasReadPermission() && runCatching {
+        appContext.contentResolver.query(android.content.ContentUris.withAppendedId(CalendarContract.Calendars.CONTENT_URI,id),
+            arrayOf(CalendarContract.Calendars._ID),null,null,null)?.use { it.moveToFirst() }==true
+    }.getOrDefault(false)
+
     /**
      * The events of one calendar inside one range.
      *
@@ -70,34 +76,24 @@ internal class DeviceCalendarStore(context: Context) {
         val bounded = limit.coerceIn(1, CalendarRules.MAX_ROWS)
         val rows = mutableListOf<CalendarEventRow>()
         return try {
-            appContext.contentResolver.query(
-                CalendarContract.Events.CONTENT_URI,
-                arrayOf(
-                    CalendarContract.Events.DTSTART,
-                    CalendarContract.Events.DTEND,
-                    CalendarContract.Events.TITLE,
-                ),
-                "${CalendarContract.Events.CALENDAR_ID} = ? AND " +
-                    "${CalendarContract.Events.DELETED} = 0 AND " +
-                    "${CalendarContract.Events.DTSTART} < ? AND " +
-                    "${CalendarContract.Events.DTEND} > ?",
+            // Instances expands recurrence and supplies real UTC occurrence bounds, including all-day events.
+            val uri = CalendarContract.Instances.CONTENT_URI.buildUpon().apply {
+                android.content.ContentUris.appendId(this, startMillis)
+                android.content.ContentUris.appendId(this, endMillis)
+            }.build()
+            appContext.contentResolver.query(uri,
+                arrayOf(CalendarContract.Instances.BEGIN, CalendarContract.Instances.END,
+                    CalendarContract.Instances.TITLE, CalendarContract.Instances.ALL_DAY),
+                "${CalendarContract.Instances.CALENDAR_ID} = ? AND ${CalendarContract.Instances.BEGIN} < ? " +
+                    "AND ${CalendarContract.Instances.END} > ?",
                 arrayOf(calendarId.toString(), endMillis.toString(), startMillis.toString()),
-                "${CalendarContract.Events.DTSTART} ASC",
+                "${CalendarContract.Instances.BEGIN} ASC, ${CalendarContract.Instances.EVENT_ID} ASC",
             )?.use { cursor ->
-                val startIndex = cursor.getColumnIndexOrThrow(CalendarContract.Events.DTSTART)
-                val endIndex = cursor.getColumnIndexOrThrow(CalendarContract.Events.DTEND)
-                val titleIndex = cursor.getColumnIndexOrThrow(CalendarContract.Events.TITLE)
-                while (cursor.moveToNext() && rows.size < bounded) {
-                    val start = cursor.getLong(startIndex)
-                    // An event without an end is an all day event of one day in the provider.
-                    val end = if (cursor.isNull(endIndex)) start + ONE_DAY_MILLIS else cursor.getLong(endIndex)
-                    rows += CalendarEventRow(
-                        startMillis = start,
-                        endMillis = end,
-                        title = cursor.getString(titleIndex).orEmpty(),
-                    )
+                while (rows.size < bounded && cursor.moveToNext()) {
+                    rows += CalendarEventRow(cursor.getLong(0), cursor.getLong(1),
+                        cursor.getString(2).orEmpty(), cursor.getInt(3) != 0)
                 }
-            }
+            } ?: return null
             rows
         } catch (failure: Exception) {
             null

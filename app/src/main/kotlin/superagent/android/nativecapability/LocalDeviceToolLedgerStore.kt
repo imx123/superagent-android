@@ -106,6 +106,8 @@ internal class LocalDeviceToolLedgerStore(
             try {
                 if (staging.renameTo(target)) return
                 if (windows) {
+                    // This branch is only reachable on the Windows host JVM, never Android/Dalvik.
+                    @Suppress("NewApi")
                     Files.move(staging.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
                     return
                 }

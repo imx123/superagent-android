@@ -39,16 +39,19 @@ internal fun interface LocalTaskRunner {
 internal class DeviceLocalTaskRunner(private val context: Context) : LocalTaskRunner {
 
     override suspend fun run(prompt: String): LocalTaskRunOutcome {
-        val permit = LocalDeviceToolSwitch.takeNext()
+        val store=AndroidWorkerModelStore(context)
+        val source=superagent.android.nativecapability.NativeCapabilityStore(context)
+        // Construct this turn's client from the same decrypted immutable route we compare to the foreground grant.
+        val route=runCatching{store.read()}.getOrNull() ?: return LocalTaskRunOutcome.Failed(MISSING_MODEL, needsModelConfiguration=true)
+        val meta=superagent.android.worker.AndroidWorkerModelRouteMeta(route.provider,route.model,route.baseUrl,route.tlsFingerprint)
+        val selected=source.selectedCalendarId
+        val permit = LocalDeviceToolSwitch.takeNext(LocalDeviceToolSwitch.Binding(selected,meta))
         var controller: LocalTaskController? = null
         return try {
-            val client: ModelClient = try {
-                AndroidWorkerModelStore(context).createClient(null, null)
-            } catch (failure: Exception) {
-                return LocalTaskRunOutcome.Failed(UNREADABLE_MODEL, needsModelConfiguration = true)
-            } ?: return LocalTaskRunOutcome.Failed(MISSING_MODEL, needsModelConfiguration = true)
-
-            val tool = permit?.takeIf { it.get() }?.let { LocalDeviceTool.tool(context, it::get) }
+            val client: ModelClient = superagent.android.worker.AndroidWorkerOpenAiClient(route)
+            val tool = permit?.takeIf { it.get() }?.let { token->LocalDeviceTool.tool(context) {
+                token.get() && source.selectedCalendarId==selected && runCatching{store.readMeta()==meta}.getOrDefault(false)
+            } }
             val owner = LocalTaskController(tool = tool, policy = PolicyLocalBridge.open(context))
             controller = owner
             val task = owner.createTask(client)

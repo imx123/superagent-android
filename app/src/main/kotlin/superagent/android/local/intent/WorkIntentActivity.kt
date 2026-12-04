@@ -60,7 +60,7 @@ import superagent.android.node.NodeProcess
  * filter) and the navigation to it are added by the integration step, so this file never touches
  * the manifest, the node connection screen or the local task screen.
  */
-class WorkIntentActivity : Activity() {
+class WorkIntentActivity : superagent.android.phone.StepBackActivity() {
 
     /** The signer of the intents of this device. */
     private lateinit var signer: MemoryStatementSigner
@@ -150,8 +150,7 @@ class WorkIntentActivity : Activity() {
         }
     }
 
-    @Suppress("DEPRECATION")
-    override fun onBackPressed() {
+    override fun previousStep() {
         if (confirming) {
             // The confirmation page is a step of this screen, so the back button returns to the
             // first page instead of leaving the screen.
@@ -159,7 +158,7 @@ class WorkIntentActivity : Activity() {
             showMainPage()
             return
         }
-        super.onBackPressed()
+        finish()
     }
 
     // ------------------------------------------------------------------ pages

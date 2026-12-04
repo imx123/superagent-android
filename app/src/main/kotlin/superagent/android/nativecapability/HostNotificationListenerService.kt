@@ -8,8 +8,7 @@ import android.service.notification.StatusBarNotification
  * The state of the notification listener of this process.
  *
  * The state holds the bounded digests of the applications the user selected and the state of
- * the connection to the platform. It never leaves the process: nothing here is uploaded, and
- * nothing here is read by a turn of a local task or by the control plane.
+ * the connection to the platform. It never leaves the process. No automatic upload; only a foreground task preview may select bounded fields.
  */
 internal object HostNotificationListenerState {
 
@@ -20,6 +19,7 @@ internal object HostNotificationListenerState {
     var status: String = NotificationListenerStatus.DISCONNECTED
         private set
 
+    @Volatile internal var service: HostNotificationListenerService? = null
     private val lock = Any()
     private val listeners = mutableListOf<() -> Unit>()
 
@@ -63,12 +63,13 @@ internal object HostNotificationListenerState {
  * it keeps a bounded digest of them in the memory of this process.
  *
  * The service offers no interaction at all: it never snoozes a notification, never replies to
- * one, never cancels one and never reads the text of one.
+ * one or cancels one. A person may separately preview one selected, public title; never a body.
  */
 class HostNotificationListenerService : NotificationListenerService() {
 
     override fun onListenerConnected() {
         super.onListenerConnected()
+        HostNotificationListenerState.service = this
         HostNotificationListenerState.onConnected()
         runCatching { activeNotifications }.getOrNull()?.forEach(::onNotificationPosted)
     }
@@ -76,11 +77,13 @@ class HostNotificationListenerService : NotificationListenerService() {
     override fun onListenerDisconnected() {
         super.onListenerDisconnected()
         // The platform dropped the binding, for example because the user took the grant back.
+        HostNotificationListenerState.service = null
         HostNotificationListenerState.onDisconnected()
         HostNotificationListenerState.clear()
     }
 
     override fun onDestroy() {
+        HostNotificationListenerState.service = null
         HostNotificationListenerState.onUnbound()
         HostNotificationListenerState.clear()
         super.onDestroy()
@@ -93,6 +96,7 @@ class HostNotificationListenerService : NotificationListenerService() {
         if (!HostNotificationListenerState.buffer.accepts(notification.packageName, selected)) return
         val digest = NotificationDigest(
             packageName = notification.packageName,
+            localKey = notification.key,
             postedAtMillis = notification.postTime,
             category = notification.notification?.category,
             // Only the fact that a text exists is read. The text itself is never read.
@@ -101,6 +105,20 @@ class HostNotificationListenerService : NotificationListenerService() {
         if (HostNotificationListenerState.buffer.offer(digest, selected)) {
             HostNotificationListenerState.onDigest()
         }
+    }
+
+    /** On a foreground, per-record button press only. Never read the body or inactive history. */
+    internal fun selectedPublicTitle(record: NotificationDigest): String? {
+        val key = record.localKey ?: return null
+        if (record.packageName !in NativeCapabilityStore(this).notificationPackages()) return null
+        return runCatching {
+            val live = getActiveNotifications(arrayOf(key)).singleOrNull() ?: return null
+            if (live.key != key || live.packageName != record.packageName || live.postTime != record.postedAtMillis) return null
+            val notification = live.notification ?: return null
+            if (notification.visibility != Notification.VISIBILITY_PUBLIC || notification.category !in
+                setOf(Notification.CATEGORY_EVENT, Notification.CATEGORY_REMINDER, Notification.CATEGORY_TRANSPORT)) return null
+            PhoneSourceRules.publicTitle(notification.extras?.getCharSequence(Notification.EXTRA_TITLE)?.toString())
+        }.getOrNull()
     }
 
     override fun onNotificationRemoved(sbn: StatusBarNotification?) {

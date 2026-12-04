@@ -436,6 +436,11 @@ class NodeConnectionActivity : Activity() {
             setStatus("提示：连接参数与已保存的凭据不一致，请先更新凭据。")
             return
         }
+        if (PhoneLanAccess.missing(this, saved.endpoint)) {
+            setStatus("直连局域网的 Windows 主控需要本地网络权限。拒绝后不会改走其他连接。")
+            PhoneLanAccess.request(this)
+            return
+        }
         ensureNotificationPermissionThenStart()
     }
 
@@ -482,6 +487,11 @@ class NodeConnectionActivity : Activity() {
         grantResults: IntArray,
     ) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == PhoneLanAccess.REQUEST) {
+            if (grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED) onConnectClicked()
+            else setStatus("本地网络未授权；可在系统设置中重新允许，然后手动重连。")
+            return
+        }
         if (requestCode != REQUEST_NOTIFICATIONS) return
         // The connection does not depend on the notification permission.
         launchService()

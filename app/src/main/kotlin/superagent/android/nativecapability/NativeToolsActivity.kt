@@ -148,7 +148,8 @@ class NativeToolsActivity : Activity() {
     private fun buildCalendarSection() {
         addHeading("二、日历（CalendarContract）")
         calendarStatus = addLabel("")
-        addButton("请求日历读取与写入权限") { requestCalendarPermissions() }
+        addButton("允许读取所选日历") { requestPermissions(arrayOf(Manifest.permission.READ_CALENDAR), REQUEST_CALENDAR) }
+        addButton("另行允许手动写入日历") { requestPermissions(arrayOf(Manifest.permission.WRITE_CALENDAR), REQUEST_CALENDAR) }
         addButton("刷新日历来源") { renderCalendars() }
         calendarList = addColumn()
         addLabel("限时范围：")
@@ -295,14 +296,6 @@ class NativeToolsActivity : Activity() {
                 }
             })
         }
-    }
-
-    private fun requestCalendarPermissions() {
-        // The request only happens on this tap. Nothing requests a permission on its own.
-        requestPermissions(
-            arrayOf(Manifest.permission.READ_CALENDAR, Manifest.permission.WRITE_CALENDAR),
-            REQUEST_CALENDAR,
-        )
     }
 
     override fun onRequestPermissionsResult(

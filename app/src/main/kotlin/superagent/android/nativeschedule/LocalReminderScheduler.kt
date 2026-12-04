@@ -111,7 +111,7 @@ internal object LocalReminderScheduler {
         val apiLevel = Build.VERSION.SDK_INT
         val alarms = runCatching { context.getSystemService(AlarmManager::class.java) }.getOrNull()
             ?: return LocalReminderCapabilities.decide(apiLevel, alarmManagerAvailable = false, exactAccessGranted = false)
-        if (apiLevel < LocalReminderCapabilities.EXACT_ALARM_ACCESS_API) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
             return LocalReminderCapabilities.decide(apiLevel, true, true)
         }
         var granted = false

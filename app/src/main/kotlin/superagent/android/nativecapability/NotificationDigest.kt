@@ -5,13 +5,14 @@ package superagent.android.nativecapability
  *
  * The digest is the package, the time the platform posted it and two facts about its shape.
  * The text of a notification is never kept, so a digest can be shown on the screen of this
- * device and can never be handed to a model or to the control plane.
+ * device. A separate confirmed task may send the displayed package/time, never the local key.
  */
 internal data class NotificationDigest(
     val packageName: String,
     val postedAtMillis: Long,
     val category: String?,
     val hasText: Boolean,
+    val localKey: String? = null, // OS key, in memory only. Never sent in a task.
 )
 
 /**

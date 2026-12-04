@@ -1,20 +1,19 @@
 plugins {
-    id("com.android.application") version "8.10.1"
-    id("org.jetbrains.kotlin.android") version "2.2.0"
+    id("com.android.application") version "9.1.1"
 }
 
 val acceptanceBuild = providers.gradleProperty("superagentAcceptance").orNull == "true"
 
 android {
     namespace = "superagent.android"
-    compileSdk = 36
+    compileSdk = 37
 
     defaultConfig {
         applicationId = "superagent.android"
         minSdk = 24
-        targetSdk = 36
-        versionCode = if (acceptanceBuild) 5 else 1
-        versionName = "0.1.0"
+        targetSdk = 37
+        versionCode = if (acceptanceBuild) 6 else 2
+        versionName = "0.2.0-trial"
         manifestPlaceholders["showStandardLaunchers"] = "true"
     }
 
@@ -23,6 +22,14 @@ android {
     }
 
     buildTypes {
+        create("trial") {
+            initWith(getByName("release"))
+            applicationIdSuffix = ".trial"
+            isDebuggable = false
+            matchingFallbacks += listOf("release")
+            manifestPlaceholders["showStandardLaunchers"] = "true"
+            manifestPlaceholders["showAcceptanceLauncher"] = "false"
+        }
         debug {
             applicationIdSuffix = if (acceptanceBuild) ".acceptance" else ".debug"
             manifestPlaceholders["showStandardLaunchers"] = (!acceptanceBuild).toString()

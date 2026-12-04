@@ -353,12 +353,18 @@ class LocalTaskActivity : Activity() {
             renderTool()
             return
         }
+        val current=runCatching{superagent.android.worker.AndroidWorkerModelStore(this).readMeta()}.getOrNull()
+        val calendar=superagent.android.nativecapability.NativeCapabilityStore(this).selectedCalendarId
+        if(current==null||calendar<=0||!superagent.android.nativecapability.DeviceCalendarStore(this).hasReadPermission()){
+            toolStatus.text="请选择已授权的日历并配置模型，再允许本次读取。";return
+        }
+        val binding=LocalDeviceToolSwitch.Binding(calendar,current)
         val dialog = AlertDialog.Builder(this)
             .setTitle("允许下一次任务读取日历")
-            .setMessage("下一次任务可以读取已选日历。事件标题和时间将提供给当前配置的模型。")
+            .setMessage("下一次任务可以读取日历 #$calendar。事件标题和时间将提供给 ${current.provider}/${current.model}，端点 ${current.baseUrl}。")
             .setNegativeButton("取消", null)
             .setPositiveButton("允许本次") { _, _ ->
-                LocalDeviceToolSwitch.setEnabled(true)
+                LocalDeviceToolSwitch.allow(binding)
                 renderTool()
             }
             .create()

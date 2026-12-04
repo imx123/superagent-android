@@ -51,6 +51,7 @@ internal object AndroidWorkerModelRouteValidator {
         val trimmed = raw?.trim().orEmpty()
         if (trimmed.isEmpty() || trimmed.length > MAX_NAME) return null
         if (!MODEL.matches(trimmed)) return null
+        if (superagent.android.BuildConfig.BUILD_TYPE == "trial" && trimmed != "MiniMax-M4") return null
         return trimmed
     }
 

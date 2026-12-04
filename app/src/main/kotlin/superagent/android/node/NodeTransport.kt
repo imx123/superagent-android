@@ -467,7 +467,11 @@ internal class OkHttpNodeTransport(private val config: NodeConnectionConfig) : N
         response.use {
             return when {
                 it.code == 204 || it.code == 200 -> NodePostResult.ACCEPTED
-                it.code == 409 -> NodePostResult.STALE_LEASE
+                it.code == 409 -> {
+                    // A conflicting observation is not a lease revocation. Never tear down a healthy stream for it.
+                    val obj=runCatching{Json.parseToJsonElement(readPrefix(it)) as? JsonObject}.getOrNull()
+                    if((obj?.get("code") as? JsonPrimitive)?.content=="STALE_CONNECTION")NodePostResult.STALE_LEASE else NodePostResult.FATAL
+                }
                 it.code == 401 || it.code == 403 -> NodePostResult.FATAL
                 it.code == 408 || it.code == 429 || it.code >= 500 -> NodePostResult.RETRYABLE
                 else -> NodePostResult.FATAL
