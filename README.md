@@ -6,11 +6,11 @@ English: [README.en.md](README.en.md)
 
 ## 状态
 
-开发中。已完成到 Phase 5B（原生记忆闭环）；真机上的 Keystore、移动数据经 Tailscale、JobScheduler 和系统重建服务仍待验收。逐轮记录见 [project_handoff.md](project_handoff.md)。
+开发中。Phase 6 已通过 Windows 主机验收，Android JVM 测试共 767 项。系统权限、运行中撤权和受保护窗口仍待 Phase 6 真机验收。逐轮记录见 [project_handoff.md](project_handoff.md)。
 
 ## 与控制面仓库的关系
 
-- 控制面和节点协议在 `superagent` 仓库（TypeScript 的 DSH bundle）。
+- 控制面和节点协议在 [Superagent 控制面仓库的 next 分支](https://github.com/imx123/super-personal-assistant/tree/next)。
 - 线格式、ADR 和验收决策在控制面仓库的 `docs/roadmap/android-native/`。
 - 本仓库只放 Android 实现、测试和交接记录。改动协议时，两边都要记录对方的提交。
 
@@ -38,7 +38,7 @@ English: [README.en.md](README.en.md)
 
 ## 第三方依赖
 
-`cc.noharry:agent-runtime`、`com.squareup.okhttp3:okhttp`、`androidx.sqlite:sqlite-bundled`、`junit:junit`，版本见 `app/build.gradle.kts`。正式 NOTICE 待在集成时复核。
+`cc.noharry:agent-runtime`、`com.squareup.okhttp3:okhttp`、`androidx.sqlite:sqlite-bundled`、`androidx.work:work-runtime`、`junit:junit`，版本见 `app/build.gradle.kts`。正式 NOTICE 待在集成时复核。
 
 ## 许可证
 

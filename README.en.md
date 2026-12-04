@@ -6,11 +6,11 @@ The Android secondary node of Personal Super-agent. The phone dials out to the d
 
 ## Status
 
-In development. Phase 5B (the native memory loop) is done; Keystore on a real device, mobile data over Tailscale, JobScheduler and system-driven service restart are still to be verified. See [project_handoff.md](project_handoff.md) for the per-round records.
+In development. Phase 6 passed 767 Android JVM tests on a Windows host. Device acceptance still covers Android permissions, revocation during running tasks, and protected windows. See [project_handoff.md](project_handoff.md) for the per-round records.
 
 ## Relation to the control-plane repository
 
-- The control plane and the node protocol live in the `superagent` repository (a TypeScript DSH bundle).
+- The control plane and node protocol live on the [next branch of the Superagent control-plane repository](https://github.com/imx123/super-personal-assistant/tree/next).
 - Wire formats, ADRs and acceptance decisions live in `docs/roadmap/android-native/` of that repository.
 - This repository holds the Android implementation, its tests and the handoff records. When the protocol changes, record the other side's commit on both sides.
 
@@ -38,7 +38,7 @@ The debug package is `superagent.android.debug`. Add `-PsuperagentAcceptance=tru
 
 ## Third-party dependencies
 
-`cc.noharry:agent-runtime`, `com.squareup.okhttp3:okhttp`, `androidx.sqlite:sqlite-bundled` and `junit:junit`; see `app/build.gradle.kts` for the versions. The formal NOTICE is still to be reviewed at integration.
+`cc.noharry:agent-runtime`, `com.squareup.okhttp3:okhttp`, `androidx.sqlite:sqlite-bundled`, `androidx.work:work-runtime` and `junit:junit`; see `app/build.gradle.kts` for the versions. The formal NOTICE is still to be reviewed at integration.
 
 ## License
 
