@@ -6,6 +6,7 @@ import android.content.pm.PackageInfo
 import android.content.pm.PackageManager
 import android.graphics.Rect
 import android.os.Build
+import android.view.Display
 import android.view.accessibility.AccessibilityWindowInfo
 import java.security.MessageDigest
 
@@ -108,19 +109,29 @@ internal class AndroidPhoneUseScreenState(context: Context) : PhoneUseScreenStat
 /**
  * The windows of the screen of this device.
  *
- * This build has no accessibility service, so the windows of the screen are not known and the
- * source hands nothing to the gateway. Every request of the phone use is therefore refused,
- * and the refusal is the truth of the build: there is no engine that could drive the screen.
+ * The source reads the windows the accessibility service of the phone use sees on the default
+ * display, topmost first, exactly as the platform hands them. It takes nothing from a request
+ * and it keeps nothing: every read is a read of the screen as it is right now.
  *
- * The mapping of the windows of the platform into the layers of the gateway is here, so a
- * build that really reads the windows of the screen has one place that does it. The mapping
- * takes the package of a window from its root, so the package is the package that really owns
- * the window.
+ * A service that is not bound, a read that fails and a window that lies on another display all
+ * mean the same thing for the gateway: nothing is known about the screen, and every request is
+ * refused. The mapping takes the package of a window from its root, so the package is the
+ * package that really owns the window.
  */
-internal class AndroidAccessibilityWindowSource : PhoneUseWindowSource {
+internal class AndroidAccessibilityWindowSource(
+    /** The windows of the default display, topmost first, or null when none may be read. */
+    private val windows: () -> List<AccessibilityWindowInfo>? = { null },
+) : PhoneUseWindowSource {
 
-    /** The layers of the screen. There is no service in this build, so there are none. */
-    override fun currentLayers(): List<PhoneUseWindowLayer> = emptyList()
+    /** The layers of the screen, or nothing when the windows of the screen are not known. */
+    override fun currentLayers(): List<PhoneUseWindowLayer> {
+        val current = try {
+            windows()
+        } catch (failure: Exception) {
+            null
+        } ?: return emptyList()
+        return layers(current)
+    }
 
     companion object {
 
@@ -130,13 +141,24 @@ internal class AndroidAccessibilityWindowSource : PhoneUseWindowSource {
          * The windows are handed in the order of the platform, so the first window is the
          * topmost one. A window whose root is not known carries no package, and the gateway
          * refuses a request whose topmost window has none.
+         *
+         * A window that lies on another display than the default one makes the whole screen
+         * unknown: this build never tells a window of a second display from a window of the
+         * default one, so it refuses instead of guessing.
          */
         fun layers(windows: List<AccessibilityWindowInfo>): List<PhoneUseWindowLayer> {
+            if (windows.any { !isOnDefaultDisplay(it) }) return emptyList()
             val layers = ArrayList<PhoneUseWindowLayer>(windows.size)
             for (index in windows.indices) {
                 layers += layer(windows[index], index)
             }
             return layers
+        }
+
+        /** True when the window lies on the default display, as far as the platform says. */
+        private fun isOnDefaultDisplay(window: AccessibilityWindowInfo): Boolean {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return true
+            return runCatching { window.displayId == Display.DEFAULT_DISPLAY }.getOrDefault(false)
         }
 
         /** Maps one window of the platform into a layer of the gateway. */
@@ -152,6 +174,7 @@ internal class AndroidAccessibilityWindowSource : PhoneUseWindowSource {
                 type = windowType(type),
                 isAccessibilityOverlay = type == AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY,
                 order = order,
+                windowId = runCatching { window.id }.getOrDefault(PhoneUseWindowLayer.UNKNOWN_WINDOW_ID),
             )
         }
 

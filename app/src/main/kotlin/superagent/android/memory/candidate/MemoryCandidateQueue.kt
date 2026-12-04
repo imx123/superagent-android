@@ -40,6 +40,20 @@ internal data class MemoryQueueState(
      * the control plane took is not a candidate that was approved.
      */
     val lastStatus: String = "",
+    /**
+     * The submitted candidates the control plane says still wait for a decision.
+     *
+     * The four numbers are the review of the candidates this device sent, as the control plane
+     * told it. A candidate that was taken is not a candidate that was approved, and a candidate
+     * whose review was never learned is counted as unknown and never as approved.
+     */
+    val reviewPending: Int = 0,
+    /** The submitted candidates a person decided for. */
+    val reviewApproved: Int = 0,
+    /** The submitted candidates a person decided against. */
+    val reviewRejected: Int = 0,
+    /** The submitted candidates whose review this device does not know. */
+    val reviewUnknown: Int = 0,
 )
 
 /**
@@ -162,6 +176,21 @@ internal class MemoryCandidateQueue(private val directory: File) {
     }
 
     /**
+     * The records of the candidates the control plane took whose review may still change.
+     *
+     * A record whose review is final — a person decided, or the control plane said it cannot say —
+     * is not returned, so a question is never asked twice about a thing that will not change. A
+     * record of an older build carries no review at all and is returned: this device does not know
+     * what was decided about it yet.
+     */
+    fun awaitingReview(limit: Int = DEFAULT_LIMIT): List<MemoryCandidateRecord> = synchronized(lock) {
+        val ordered = settledLocked()
+            .filter { it.state == MemoryCandidateState.SUBMITTED && !MemoryIngressReview.isFinal(it.review) }
+            .sortedBy { it.createdAt }
+        if (ordered.size <= limit) ordered else ordered.subList(0, limit)
+    }
+
+    /**
      * Remembers that a candidate was sent at least once.
      *
      * The next round asks the control plane for the receipt of the intent before it sends it
@@ -228,6 +257,25 @@ internal class MemoryCandidateQueue(private val directory: File) {
         true
     }
 
+    /**
+     * Remembers what the control plane said was decided about one settled candidate.
+     *
+     * The record keeps the state of the review and nothing else: no text of the candidate, no
+     * note of a reviewer and no id of a memory. A state that is not one of the closed list is not
+     * written, so a record never holds a word this protocol does not know. A candidate that is
+     * not settled, or that was refused for good, is left alone: there is no review to remember.
+     */
+    fun markReview(intentId: String, review: String): Boolean = synchronized(lock) {
+        if (!MemoryIngressReview.VALUES.contains(review)) return@synchronized false
+        val file = settledFile(intentId)
+        if (!file.isFile) return@synchronized false
+        val record = readRecord(file) ?: return@synchronized false
+        if (record.state != MemoryCandidateState.SUBMITTED) return@synchronized false
+        if (record.review == review) return@synchronized true
+        writeAtomically(file, encodeRecord(record.copy(review = review)))
+        true
+    }
+
     /** The state of the queue, as the user interface and the node service show it. */
     fun summary(): MemoryQueueState = synchronized(lock) {
         val waiting = pendingLocked()
@@ -238,11 +286,25 @@ internal class MemoryCandidateQueue(private val directory: File) {
         var newest = ""
         var lastStatus = ""
         var newestStatus = ""
+        var reviewPending = 0
+        var reviewApproved = 0
+        var reviewRejected = 0
+        var reviewUnknown = 0
         for (record in records) {
             when (record.state) {
                 MemoryCandidateState.SUBMITTED -> submitted += 1
                 MemoryCandidateState.NEEDS_CONFIRMATION -> needsConfirmation += 1
                 MemoryCandidateState.PENDING -> Unit
+            }
+            if (record.state == MemoryCandidateState.SUBMITTED) {
+                when (record.review) {
+                    MemoryIngressReview.PENDING -> reviewPending += 1
+                    MemoryIngressReview.APPROVED -> reviewApproved += 1
+                    MemoryIngressReview.REJECTED -> reviewRejected += 1
+                    // A record that never learned the review, and a record the control plane
+                    // answered `unknown` with, are both shown as unknown.
+                    else -> reviewUnknown += 1
+                }
             }
             if (record.reason.isNotEmpty() && record.createdAt >= newest) {
                 newest = record.createdAt
@@ -270,6 +332,10 @@ internal class MemoryCandidateQueue(private val directory: File) {
             needsConfirmation = needsConfirmation,
             lastCode = lastCode,
             lastStatus = lastStatus,
+            reviewPending = reviewPending,
+            reviewApproved = reviewApproved,
+            reviewRejected = reviewRejected,
+            reviewUnknown = reviewUnknown,
         )
     }
 
@@ -419,6 +485,10 @@ internal class MemoryCandidateQueue(private val directory: File) {
         val kind = MemoryCandidateSourceKind.values().firstOrNull { it.wire == sourceKind } ?: return null
         val settled = MemoryCandidateState.values().firstOrNull { it.wire == state } ?: return null
         if (!isMemoryToken(intentId)) return null
+        // A record of an older build carries no review, and a review that is not one of the closed
+        // list is not a review: the record is read anyway and this device keeps saying it does
+        // not know.
+        val review = MemoryIngressReview.of(root.text("review"))
         return MemoryCandidateRecord(
             intentId = intentId,
             installationId = installationId,
@@ -431,6 +501,7 @@ internal class MemoryCandidateQueue(private val directory: File) {
             state = settled,
             receiptStatus = receiptStatus,
             reason = reason,
+            review = review,
         )
     }
 
@@ -466,6 +537,7 @@ internal class MemoryCandidateQueue(private val directory: File) {
         body.put("state", record.state.wire)
         body.put("receiptStatus", record.receiptStatus)
         body.put("reason", record.reason)
+        body.put("review", record.review)
         return body.build()
     }
 }

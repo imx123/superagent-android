@@ -97,6 +97,11 @@ internal class OkHttpPermissionSyncTransport(private val config: NodeConnectionC
         val url = permissionsUrl(nodeId).newBuilder()
             .addQueryParameter("epoch", epoch)
             .addQueryParameter("after", after.toString())
+            // This client speaks the restrict-only operation, so it always asks for its
+            // increments. A control plane that does not know the parameter ignores it and does
+            // not declare the capability in its answer, and this client then never sends such a
+            // change to it.
+            .addQueryParameter("exactResourceRevoke", "1")
             .apply {
                 for (id in knownChangeIds) addQueryParameter("changeId", id)
             }

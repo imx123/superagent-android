@@ -349,6 +349,155 @@ class PermissionSyncClientTest {
         second.close()
     }
 
+    @Test
+    fun twoExactRevokesOfOneObjectInOneBatchAreBothApplied() {
+        policy.changes += change(revision = 1, subject = "mcp__x__y")
+        policy.changes += change(revision = 2, subject = "mcp__x__z")
+        worker.owned += "worker-1"
+        transport.pullAnswer = PermissionSyncAnswer.Ok(
+            pullResponse(
+                revision = 9,
+                changes = listOf(
+                    PermissionPullChange(
+                        revision = 8,
+                        change = PermissionSyncFixture.RECORD.copy(
+                            changeId = "psc-remote-a",
+                            operation = PermissionOperation.REVOKE_RESOURCE,
+                            resourceScope = listOf("mcp__x__y"),
+                        ),
+                    ),
+                    PermissionPullChange(
+                        revision = 9,
+                        change = PermissionSyncFixture.RECORD.copy(
+                            changeId = "psc-remote-b",
+                            operation = PermissionOperation.REVOKE_RESOURCE,
+                            resourceScope = listOf("mcp__x__z"),
+                        ),
+                    ),
+                ),
+                exactResourceRevoke = true,
+            ),
+        )
+        val client = client()
+
+        client.runRound()
+
+        // Both resources of the one object are taken away: neither of the two facts is
+        // swallowed by the other, and no third resource is touched.
+        assertEquals(2, policy.revocations.size)
+        assertEquals(
+            setOf("mcp__x__y", "mcp__x__z"),
+            policy.revocations.map { it.subject }.toSet(),
+        )
+        assertTrue(policy.revocations.all { it.session.sessionId == "worker-1" })
+    }
+
+    @Test
+    fun anExpansionAlreadyInThePulledStateSupersedesAnEarlierExactRevoke() {
+        policy.changes += change(revision = 1, subject = "mcp__x__y")
+        policy.changes += change(revision = 2, subject = "mcp__x__z")
+        worker.owned += "worker-1"
+        transport.pullAnswer = PermissionSyncAnswer.Ok(
+            pullResponse(
+                revision = 9,
+                changes = listOf(
+                    PermissionPullChange(
+                        revision = 8,
+                        change = PermissionSyncFixture.RECORD.copy(
+                            changeId = "psc-remote-a",
+                            operation = PermissionOperation.REVOKE_RESOURCE,
+                            resourceScope = listOf("mcp__x__y"),
+                        ),
+                    ),
+                    PermissionPullChange(
+                        revision = 9,
+                        change = PermissionSyncFixture.RECORD.copy(
+                            changeId = "psc-remote-b",
+                            operation = PermissionOperation.EXPAND,
+                            resourceScope = listOf("mcp__x__y"),
+                        ),
+                    ),
+                ),
+                scopes = listOf(PermissionScopeView(
+                    scopeKey = "canonical:worker-1",
+                    scope = PermissionScope.Canonical("worker-1"),
+                    revision = 9,
+                    effective = listOf(PermissionGrant("tool", resourceScope = listOf("mcp__x__y", "mcp__x__z"))),
+                )),
+                exactResourceRevoke = true,
+            ),
+        )
+        val client = client()
+
+        client.runRound()
+
+        assertTrue(policy.revocations.isEmpty())
+    }
+
+    @Test
+    fun anExactRevokeOfTheUserIsSentToAControlPlaneThatDeclaredTheOperation() {
+        val change = exactRevoke(revision = 1, subject = "mcp__x__y")
+        policy.changes += change
+        transport.pullAnswer = PermissionSyncAnswer.Ok(pullResponse(revision = 0, exactResourceRevoke = true))
+        val client = client()
+
+        client.runRound()
+
+        assertEquals(1, transport.pushes.size)
+        val submission = transport.pushes.first().first()
+        assertEquals(PermissionOperation.REVOKE_RESOURCE, submission.record.operation)
+        assertEquals(listOf("mcp__x__y"), submission.record.resourceScope)
+        assertEquals(identityOfExact(change), submission.record.changeId)
+    }
+
+    @Test
+    fun anExactRevokeIsNeverSentToAControlPlaneThatDidNotDeclareTheOperation() {
+        policy.changes += exactRevoke(revision = 1, subject = "mcp__x__y")
+        val client = client()
+
+        client.runRound()
+
+        // A control plane of an earlier build ignores the query and declares nothing: the
+        // change waits in the durable queue of this device and is not lost.
+        assertTrue(transport.pushes.isEmpty())
+        assertEquals(1, store.pending().size)
+        assertEquals(PermissionSyncClient.CODE_EXACT_REVOKE_UNSUPPORTED, client.state().code)
+        assertFalse(store.exactResourceRevokeSupported())
+    }
+
+    @Test
+    fun anExactRevokeTheControlPlaneCannotReadStaysInTheQueue() {
+        val change = exactRevoke(revision = 1, subject = "mcp__x__y")
+        policy.changes += change
+        transport.pullAnswer = PermissionSyncAnswer.Ok(pullResponse(revision = 0, exactResourceRevoke = true))
+        transport.pushAnswer = PermissionSyncAnswer.Ok(
+            listOf(outcome(identityOfExact(change), PermissionSyncStatus.REJECTED, PermissionOutcomeCode.INVALID_RECORD)),
+        )
+        val client = client()
+
+        client.runRound()
+
+        assertEquals(1, store.pending().size)
+        assertEquals(PermissionSyncClient.CODE_EXACT_REVOKE_UNSUPPORTED, client.state().code)
+        assertFalse(store.exactResourceRevokeSupported())
+    }
+
+    @Test
+    fun thePrefixBeforeAnExactRevokeIsStillSentToAControlPlaneThatDoesNotDeclareIt() {
+        policy.changes += change(revision = 1, subject = "mcp__x__y")
+        policy.changes += exactRevoke(revision = 2, subject = "mcp__x__y")
+        val client = client()
+
+        client.runRound()
+
+        // The numbering of this device never gets a hole: the change before the exact revoke
+        // goes out, and the exact revoke itself waits.
+        assertEquals(1, transport.pushes.size)
+        assertEquals(1, transport.pushes.first().size)
+        assertEquals(PermissionOperation.EXPAND, transport.pushes.first().first().record.operation)
+        assertEquals(1, store.pending().count { it.record.operation == PermissionOperation.REVOKE_RESOURCE })
+    }
+
     // ---------------------------------------------------------------- helpers
 
     /** The store of the sync, in a directory of the test. */
@@ -392,6 +541,27 @@ class PermissionSyncClientTest {
         origin = PolicyChange.ORIGIN_TRUSTED_UI,
     )
 
+    /** One change of the user who took one exact resource back on the private screen. */
+    private fun exactRevoke(
+        revision: Long,
+        sessionId: String = "worker-1",
+        subject: String,
+    ): PolicyChange = PolicyChange.create(
+        scope = account,
+        request = PolicyChangeRequest(
+            session = PolicySessionKey.canonical(sessionId),
+            capability = PolicyCapability.TOOL,
+            subject = subject,
+            effect = PolicyEffect.DENY,
+            note = "",
+            origin = PolicyChange.ORIGIN_TRUSTED_EXACT_REVOKE,
+            syncBaseRevision = 0L,
+        ),
+        revision = revision,
+        createdAt = "2026-01-01T00:00:00.000Z",
+        origin = PolicyChange.ORIGIN_TRUSTED_EXACT_REVOKE,
+    )
+
     /**
      * The identity the capture gives to a change of the policy.
      *
@@ -401,6 +571,14 @@ class PermissionSyncClientTest {
         policyChangeId = change.changeId,
         chainKey = "canonical:${change.sessionId}|tool",
         operation = PermissionOperation.EXPAND,
+        resourceScope = listOf(change.subject.orEmpty()),
+    )
+
+    /** The identity the capture gives to the subtraction of one exact resource. */
+    private fun identityOfExact(change: PolicyChange): String = capture.identityOf(
+        policyChangeId = change.changeId,
+        chainKey = "canonical:${change.sessionId}|tool",
+        operation = PermissionOperation.REVOKE_RESOURCE,
         resourceScope = listOf(change.subject.orEmpty()),
     )
 
@@ -423,16 +601,19 @@ class PermissionSyncClientTest {
         changes: List<PermissionPullChange> = emptyList(),
         conflicts: List<PermissionConflictView> = emptyList(),
         confirmed: List<String> = emptyList(),
+        exactResourceRevoke: Boolean = false,
+        scopes: List<PermissionScopeView> = emptyList(),
     ): PermissionPullResponse = PermissionPullResponse(
         installationEpoch = "install-one",
         lastDeviceSeq = 0L,
         revision = revision,
         after = 0L,
-        scopes = emptyList(),
+        scopes = scopes,
         changes = changes,
         conflicts = conflicts,
         confirmedChangeIds = confirmed,
         gap = false,
+        exactResourceRevoke = exactResourceRevoke,
     )
 
     /** The whole state of the store, so the absence of a secret can be checked. */

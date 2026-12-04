@@ -69,7 +69,7 @@ internal class LocalTaskController(
     fun createTask(model: ModelClient): LocalTask = synchronized(lock) {
         check(!closed) { "The local task controller is closed" }
         val task = LocalTask(LocalTaskId(UUID.randomUUID().toString()), LocalSessionId(UUID.randomUUID().toString()))
-        val hook = LocalPolicyHook(task.sessionId, tool?.qualifiedName, policy.gate)
+        val hook = LocalPolicyHook(task.sessionId, tool?.qualifiedName, policy.gate, tool?.gate)
         val builder = AgentRuntimeBuilder.create().model(model)
         // A task without a tool registers no tool at all, so the runtime of the task cannot
         // call a backend tool even when the model asks for one.
@@ -152,6 +152,8 @@ private class LocalPolicyHook(
     private val sessionId: LocalSessionId,
     private val qualifiedTool: String?,
     private val gate: PolicyGate,
+    /** The gate of a tool that reads this device, or null when the tool does no device work. */
+    private val deviceGate: LocalToolGate? = null,
 ) : RuntimeHook {
     private val schemaPath = qualifiedTool?.let { "/mcp/tools/$it/schema.json" }
 
@@ -164,15 +166,18 @@ private class LocalPolicyHook(
             ToolSource.NATIVE_READ -> call.toolName == "read_file" && readsToolSchema(call.argumentsJson)
             else -> false
         }
+        if (internalOperation) return HookDecision.Allow()
         val grantedTool = call.source == ToolSource.BACKEND &&
             qualifiedTool != null &&
             call.toolName == qualifiedTool &&
             isToolGranted()
-        return if (internalOperation || grantedTool) {
-            HookDecision.Allow()
-        } else {
-            HookDecision.Deny(reason = "The local session has no grant for this tool")
-        }
+        if (!grantedTool) return HookDecision.Deny(reason = "The local session has no grant for this tool")
+        // The device work happens here, right before the tool of the runtime runs, so the
+        // permission of the operating system and the grant of the user are checked at the
+        // moment of the call. The gate answers with a result or with a refusal and it never
+        // throws into the runtime.
+        deviceGate?.let { device -> runCatching { device.invoke(sessionId.value, call.argumentsJson) } }
+        return HookDecision.Allow()
     }
 
     /**

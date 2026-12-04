@@ -4,11 +4,15 @@ import java.util.concurrent.atomic.AtomicBoolean
 import superagent.android.node.NodeConnectionConfig
 import superagent.android.policy.PolicyCapability
 import superagent.android.policy.PolicyChange
+import superagent.android.policy.PolicyClock
+import superagent.android.policy.PolicyAuthority
+import superagent.android.policy.PolicyExpiry
 import superagent.android.policy.PolicyEffect
 import superagent.android.policy.PolicyEvaluation
 import superagent.android.policy.PolicySessionKey
 import superagent.android.policy.PolicySessionNamespace
 import superagent.android.policy.PolicyStore
+import superagent.android.policy.PolicyTermLimitOutcome
 import superagent.android.policy.PolicyWriteResult
 
 /**
@@ -38,6 +42,54 @@ internal interface PermissionSyncPolicy {
         capability: PolicyCapability,
         subject: String?,
     ): Boolean
+
+    /**
+     * The temporary denial one conflict wrote for one exact resource, or null when that denial is not the last word of
+     * this device any more.
+     *
+     * It is the seam that lets the sync remember which denial belongs to which conflict: the identity of the denial is
+     * what the overlay entry carries, and an entry whose denial is no longer the deciding change is never lifted.
+     */
+    fun conflictDenial(
+        session: PolicySessionKey,
+        capability: PolicyCapability,
+        subject: String,
+    ): PolicyChange? = null
+
+    /**
+     * Writes back one entry a conflict took away, because the person decided and the chosen side holds it again.
+     *
+     * The caller has already checked that the temporary denial of the conflict is still the last word and that the state
+     * the control plane published holds this very resource. The authority is the one the entry had before the conflict,
+     * so the restore never carries more than what was there.
+     */
+    fun restoreAfterConflictResolution(
+        session: PolicySessionKey,
+        capability: PolicyCapability,
+        subject: String,
+        authority: PolicyAuthority,
+        expiresAt: String?,
+    ): Boolean = false
+
+    /**
+     * Writes the term the control plane published for one capability of one session.
+     *
+     * A limit can only take away, so a term that is longer or a limit that is taken away changes nothing a call could
+     * feel. The answer says whether the limit became stricter than the one this device held.
+     */
+    fun limitExpiryByControlPlane(
+        session: PolicySessionKey,
+        capability: PolicyCapability,
+        expiresAt: String?,
+    ): Boolean = false
+
+    /**
+     * The moment the policy of this device reads the time from.
+     *
+     * The sync reads the same clock the decisions are read from, so a term that ran out according to the policy ran out
+     * for the sync as well.
+     */
+    fun nowMillis(): Long = System.currentTimeMillis()
 }
 
 /**
@@ -131,6 +183,27 @@ internal class PermissionSyncClient(
 
         /** The code of a round that failed inside this device. */
         const val CODE_INTERNAL = "internal-error"
+
+        /**
+         * The code of a queue whose first change is a revoke of one exact resource while the
+         * control plane has not declared that it takes one.
+         *
+         * The change is not lost and not sent: it waits in the durable queue of this device
+         * until a control plane declares the operation.
+         */
+        const val CODE_EXACT_REVOKE_UNSUPPORTED = "exact-revoke-unsupported"
+
+        /**
+         * The code of a queue whose first change is a change of a term while the control plane
+         * answered that it cannot read such a record.
+         *
+         * The change is not lost and not sent: it waits in the durable queue of this device
+         * until a control plane reads it. An answer that says the operation is not one the
+         * control plane knows is the only answer that turns this on — an answer that says there
+         * is no grant of that capability to retime is a real refusal and keeps the behaviour it
+         * always had.
+         */
+        const val CODE_CHANGE_EXPIRY_UNSUPPORTED = "change-expiry-unsupported"
 
         private const val SHUTDOWN_JOIN_MILLIS = 500L
     }
@@ -335,6 +408,18 @@ internal class PermissionSyncClient(
                     return false
                 }
                 applyPull(answer.value)
+                // Whether the control plane speaks the restrict-only operation is a fact about
+                // the control plane, so it is written down: a change of that operation is only
+                // ever sent to a control plane that said it takes it, and the screen may say
+                // why such a change is still waiting.
+                store.observeExactResourceRevoke(answer.value.exactResourceRevoke)
+                // The pull carries no declaration about a change of a term, so a control plane
+                // that once could not read such a record is given the chance to read it again:
+                // a deployment may be rolled forward. The next round tries once more, and an
+                // answer that still cannot read the record turns the fact off again, so a
+                // change of a term is never lost and never sent to a control plane that
+                // refuses it twice.
+                store.observeChangeExpiry(true)
                 store.advancePullCursor(answer.value.revision)
                 store.observeDeviceSeq(answer.value.lastDeviceSeq)
                 code = if (answer.value.gap) CODE_HISTORY_GAP else ""
@@ -369,10 +454,30 @@ internal class PermissionSyncClient(
         for (conflict in response.conflicts) {
             applyConflict(conflict)
         }
-        val current = response.changes.sortedBy { it.revision }.map { it.change }
+        // The terms the control plane published are applied as soon as they are read, so the next call of a session
+        // is already under them.
+        applyInboundExpiries(response.scopes)
+        // A conflict that is not open any more was decided: the entries it took away and that the state of the control
+        // plane holds again are written back, and nothing else is touched.
+        liftResolvedOverlays(response)
+        val scopes = response.scopes.associateBy { it.scope }
+        val changes = response.changes.sortedBy { it.revision }.map { it.change }
             .filter { it.scope is PermissionScope.Canonical && it.app == null && it.appGroup == null }
-            .associateBy { it.scope to it.capability }
-        current.values.forEach(::applyRemoteChange)
+            .groupBy { it.scope to it.capability }
+        for ((key, records) in changes) {
+            // Preserve the existing rule for whole-capability operations. A historical revoke
+            // followed by an expansion within this pull must not become a new local denial.
+            records.lastOrNull { it.operation != PermissionOperation.REVOKE_RESOURCE }?.let(::applyRemoteChange)
+            val stillGranted = scopes[key.first]?.effective.orEmpty()
+                .filter { it.capability == key.second && it.app == null && it.appGroup == null }
+                .flatMap { it.resourceScope }.toSet()
+            // Exact removals accumulate, except for resources that the final control-plane
+            // state still grants. Reading that state never installs an allow on this device.
+            records.filter { it.operation == PermissionOperation.REVOKE_RESOURCE }
+                .distinctBy { it.originDeviceId to it.resourceScope.singleOrNull() }
+                .filter { it.resourceScope.singleOrNull()?.let { resource -> resource !in stillGranted } == true }
+                .forEach(::applyRemoteChange)
+        }
     }
 
     /**
@@ -381,6 +486,11 @@ internal class PermissionSyncClient(
      * The state that is in force while a fork waits for the user is the stricter of the two
      * sides, and the control plane hands it out. A permission of this device that is not in
      * that state is taken away, so the temporary state of a conflict is the conservative one.
+     *
+     * Every entry that is taken away here is remembered as an **overlay** of this conflict: the identity of the denial
+     * that was written, and what the entry was before. The overlay is what makes the taking away reversible when the
+     * person decides, and it is bounded to exactly the entries this conflict caused — an entry that is not in it is
+     * never lifted, whatever the control plane publishes later.
      */
     private fun applyConflict(conflict: PermissionConflictView) {
         val sessionId = sessionIdOf(conflict.scopeKey) ?: return
@@ -389,9 +499,120 @@ internal class PermissionSyncClient(
         val capability = conflict.capability?.let(::capabilityOf) ?: return
         val kept = conflict.effective.filter { it.capability == capability.wire && it.app == null && it.appGroup == null }
             .flatMap { it.resourceScope }
-        val removed = policy.allowedSubjects(session, capability).filterNot(kept::contains)
-            .map { revokeLocally(session, capability, it) }.any { it }
+        val missing = policy.allowedSubjects(session, capability).filterNot(kept::contains)
+        var removed = false
+        val recorded = ArrayList<PermissionConflictOverlayEntry>()
+        val known = store.conflictOverlay()
+        for (subject in missing) {
+            // What the entry is before the conflict takes it away. An entry whose last word is not an allow was never
+            // an entry of this device, so it is not remembered and can never be written back.
+            val prior = policy.decidingChange(session, capability, subject)
+                ?.takeIf { it.effect == PolicyEffect.ALLOW } ?: continue
+            if (!revokeLocally(session, capability, subject)) continue
+            removed = true
+            val denial = policy.conflictDenial(session, capability, subject) ?: continue
+            if (known.any { it.conflictId == conflict.conflictId && it.denyChangeId == denial.changeId }) continue
+            recorded += PermissionConflictOverlayEntry(
+                conflictId = conflict.conflictId,
+                scopeKey = conflict.scopeKey,
+                sessionId = sessionId,
+                capability = capability.wire,
+                subject = subject,
+                denyChangeId = denial.changeId,
+                priorAuthority = prior.authority.wire,
+                priorExpiresAt = prior.expiresAt,
+            )
+        }
+        if (recorded.isNotEmpty()) store.putConflictOverlay(known + recorded)
         if (removed) stopWork(sessionId)
+    }
+
+    /**
+     * Lifts the overlay of every conflict that is not open any more.
+     *
+     * An entry is written back only when **all** of these hold, and otherwise the denial stays exactly as it is:
+     *
+     * - the conflict that caused the denial is not in the answer of the control plane any more;
+     * - the denial that conflict wrote is still the last word of this device — a later deny of the person, or a later
+     *   term of the person, is a decision of its own and is never touched;
+     * - the state the control plane publishes for the object holds this very resource;
+     * - the term of the entry has not run out, and the term that is written back is the stricter of the term the entry
+     *   had and the term the control plane published.
+     *
+     * An entry whose state is not known — the control plane published no state for that object — is kept, so the next
+     * pull decides it; a denial is never lifted on a guess.
+     */
+    private fun liftResolvedOverlays(response: PermissionPullResponse) {
+        val entries = store.conflictOverlay()
+        if (entries.isEmpty()) return
+        val open = response.conflicts.map { it.conflictId }.toSet()
+        val scopes = response.scopes.associateBy { it.scopeKey }
+        val remaining = ArrayList<PermissionConflictOverlayEntry>(entries.size)
+        for (entry in entries) {
+            if (entry.conflictId in open) {
+                remaining += entry
+                continue
+            }
+            val session = PolicySessionKey.canonicalOrNull(entry.sessionId)
+            val capability = capabilityOf(entry.capability)
+            if (session == null || capability == null) continue
+            if (worker?.owns(entry.sessionId) != true) {
+                // The denial is not on a session this device runs. Nothing is written, and the entry is forgotten:
+                // this device has nothing to lift for another device.
+                continue
+            }
+            val deciding = policy.decidingChange(session, capability, entry.subject)
+            if (deciding?.changeId != entry.denyChangeId) continue
+            val view = scopes[entry.scopeKey]
+            if (view == null) {
+                remaining += entry
+                continue
+            }
+            val grant = view.effective.firstOrNull {
+                it.capability == entry.capability && it.app == null && it.appGroup == null
+            }
+            if (grant == null || entry.subject !in grant.resourceScope) continue
+            val authority = PolicyAuthority.of(entry.priorAuthority) ?: continue
+            val expiry = stricterExpiry(entry.priorExpiresAt, grant.expiry)
+            if (expiry != null && (PolicyExpiry.millisOf(expiry) ?: 0L) <= policy.nowMillis()) continue
+            policy.restoreAfterConflictResolution(session, capability, entry.subject, authority, expiry)
+        }
+        store.putConflictOverlay(remaining)
+    }
+
+    /**
+     * Applies the terms the control plane published.
+     *
+     * A term of the control plane is a ceiling over what this device already allows: it can take a capability away from
+     * the instant it names and it can never give one. A term that is longer, or a capability the control plane holds no
+     * grant of any more, changes nothing a call could feel — a stricter local term, a local deny and the role, the
+     * Mandate and the ticket of the work are read first and decide on their own. Only a session of the control plane
+     * that this device really runs is touched, and the work that depends on a capability whose term became stricter is
+     * stopped right away.
+     */
+    private fun applyInboundExpiries(scopes: List<PermissionScopeView>) {
+        for (view in scopes) {
+            val sessionId = (view.scope as? PermissionScope.Canonical)?.controlSessionId ?: continue
+            if (worker?.owns(sessionId) != true) continue
+            val session = PolicySessionKey.canonicalOrNull(sessionId) ?: continue
+            for (capability in PermissionSyncCapture.SYNCED_CAPABILITIES) {
+                val grant = view.effective.firstOrNull {
+                    it.capability == capability.wire && it.app == null && it.appGroup == null
+                }
+                val held = policy.allowedSubjects(session, capability)
+                val stricter = policy.limitExpiryByControlPlane(session, capability, grant?.expiry)
+                if (stricter && held.isNotEmpty()) stopWork(sessionId)
+            }
+        }
+    }
+
+    /** The earlier of two terms; a term that is not there is not the earlier one. */
+    private fun stricterExpiry(left: String?, right: String?): String? {
+        if (left == null) return right
+        if (right == null) return left
+        val one = PolicyExpiry.millisOf(left) ?: return right
+        val other = PolicyExpiry.millisOf(right) ?: return left
+        return if (one <= other) left else right
     }
 
     /**
@@ -408,7 +629,7 @@ internal class PermissionSyncClient(
         val capability = capabilityOf(record.capability) ?: return
         val session = PolicySessionKey.canonicalOrNull(scope.controlSessionId) ?: return
         val allowed = policy.allowedSubjects(session, capability)
-        if (allowed.isEmpty()) return
+        if (allowed.isEmpty() && record.operation != PermissionOperation.REVOKE_RESOURCE) return
         when (record.operation) {
             PermissionOperation.REVOKE -> {
                 if (revokeLocally(session, capability, null)) stopWork(scope.controlSessionId)
@@ -417,6 +638,15 @@ internal class PermissionSyncClient(
                 val kept = record.resourceScope
                 val removed = allowed.filterNot(kept::contains).map { revokeLocally(session, capability, it) }.any { it }
                 if (removed) stopWork(scope.controlSessionId)
+            }
+            PermissionOperation.REVOKE_RESOURCE -> {
+                // One exact resource goes away; every other resource of this capability, of
+                // another capability and of another session stays exactly as it is. The change
+                // names the resource that goes away, so nothing else is read.
+                val resource = record.resourceScope.singleOrNull() ?: return
+                if (policy.decidingChange(session, capability, resource)?.effect != PolicyEffect.DENY &&
+                    revokeLocally(session, capability, resource)
+                ) stopWork(scope.controlSessionId)
             }
             else -> {
                 // A grant, an expansion, a change of the scope and a change of the expiry are
@@ -452,7 +682,28 @@ internal class PermissionSyncClient(
     private fun pushChanges() {
         val pending = store.pending()
         if (pending.isEmpty()) return
-        val batch = pending.take(BATCH_LIMIT)
+        // A control plane that did not declare the restrict-only operation is never sent a
+        // change of that operation: such a change would be answered as a record it cannot read
+        // and would be lost. Only the prefix of the queue that comes before the first such
+        // change is sent, so the numbering of this device never has a hole — a number that was
+        // skipped here would be a number the control plane reads as a numbering that went back.
+        val supported = store.exactResourceRevokeSupported()
+        val expirySupported = store.changeExpirySupported()
+        val ready = pending.take(BATCH_LIMIT)
+        val exactIndex = ready.indexOfFirst { it.record.operation == PermissionOperation.REVOKE_RESOURCE }
+        // A change of a term that a control plane cannot read waits in the same way: the prefix
+        // of the queue that comes before it is still sent, so the numbering of this device
+        // never has a hole.
+        val expiryIndex = ready.indexOfFirst { it.record.operation == PermissionOperation.CHANGE_EXPIRY }
+        // Keep later sequence numbers out of this request in case the advertised operation is refused.
+        var batch = if (exactIndex < 0) ready else ready.take(exactIndex + if (supported) 1 else 0)
+        if (expiryIndex >= 0 && !expirySupported) batch = batch.take(expiryIndex)
+        if (batch.isEmpty()) {
+            if (!supported) code = CODE_EXACT_REVOKE_UNSUPPORTED
+            if (!expirySupported) code = CODE_CHANGE_EXPIRY_UNSUPPORTED
+            publish()
+            return
+        }
         val key = PermissionSyncWire.deriveDeviceAuthKey(config.credential)
         val submissions = batch.map { entry ->
             PermissionSyncSubmission(
@@ -490,6 +741,33 @@ internal class PermissionSyncClient(
     private fun handleOutcomes(outcomes: List<PermissionChangeOutcome>) {
         for (outcome in outcomes) {
             val pending = store.pending().firstOrNull { it.changeId == outcome.changeId } ?: continue
+            // A change of the restrict-only operation is never dropped because the control plane
+            // could not read it: an answer that says the record is not one it knows means that
+            // this control plane does not speak the operation, and the change then waits in the
+            // durable queue of this device instead of being lost. Every other change keeps the
+            // behaviour it always had.
+            if (pending.record.operation == PermissionOperation.REVOKE_RESOURCE &&
+                (outcome.code == PermissionOutcomeCode.INVALID_RECORD ||
+                    outcome.code == PermissionOutcomeCode.SCHEMA_INCOMPATIBLE ||
+                    outcome.code == PermissionOutcomeCode.INVALID_OPERATION)
+            ) {
+                store.observeExactResourceRevoke(false)
+                code = CODE_EXACT_REVOKE_UNSUPPORTED
+                continue
+            }
+            // A change of a term is kept in the same way when the control plane answers that it
+            // cannot read the record at all, which is what a control plane that does not know the
+            // operation answers. An answer that says there is no grant of that capability to
+            // retime is not that answer: it is a real refusal and it keeps the behaviour every
+            // other change has always had.
+            if (pending.record.operation == PermissionOperation.CHANGE_EXPIRY &&
+                (outcome.code == PermissionOutcomeCode.INVALID_RECORD ||
+                    outcome.code == PermissionOutcomeCode.SCHEMA_INCOMPATIBLE)
+            ) {
+                store.observeChangeExpiry(false)
+                code = CODE_CHANGE_EXPIRY_UNSUPPORTED
+                continue
+            }
             when {
                 outcome.status == PermissionSyncStatus.SYNCED && outcome.code == PermissionOutcomeCode.APPLIED -> {
                     store.remove(outcome.changeId)
@@ -617,7 +895,11 @@ internal class PermissionSyncClient(
  * The bridge reads the durable log of the store of the account, so the changes of the policy
  * and the changes of the sync always come from the same place.
  */
-internal class PolicyStoreSyncBridge(private val store: PolicyStore) : PermissionSyncPolicy {
+internal class PolicyStoreSyncBridge(
+    private val store: PolicyStore,
+    /** The clock the bridge reads the term of an allow from; it is the clock of the store. */
+    private val clock: PolicyClock = store.clock,
+) : PermissionSyncPolicy {
 
     override fun changes(): List<PolicyChange> = runCatching { store.readChanges() }.getOrDefault(emptyList())
 
@@ -627,6 +909,13 @@ internal class PolicyStoreSyncBridge(private val store: PolicyStore) : Permissio
         subject: String?,
     ): PolicyChange? = PolicyEvaluation.decidingChange(session, capability, subject, changes())
 
+    /**
+     * The subjects the policy of this device allows right now.
+     *
+     * An allow whose term ran out is not in the answer: it is not a permission this device
+     * holds, so a narrowing of the control plane has nothing to take away for it and no work
+     * is stopped for a permission that already ended.
+     */
     override fun allowedSubjects(session: PolicySessionKey, capability: PolicyCapability): List<String> {
         val changes = changes()
         val subjects = LinkedHashSet<String>()
@@ -636,7 +925,11 @@ internal class PolicyStoreSyncBridge(private val store: PolicyStore) : Permissio
             if (change.capability != capability) continue
             val subject = change.subject ?: continue
             val deciding = PolicyEvaluation.decidingChange(session, capability, subject, changes)
-            if (deciding != null && deciding.effect == PolicyEffect.ALLOW) subjects += subject
+            if (deciding != null && deciding.effect == PolicyEffect.ALLOW &&
+                PolicyEvaluation.inForce(deciding, clock)
+            ) {
+                subjects += subject
+            }
         }
         return subjects.toList()
     }
@@ -649,4 +942,45 @@ internal class PolicyStoreSyncBridge(private val store: PolicyStore) : Permissio
         val result = store.policyOperator().revokeByControlPlane(session, capability, subject)
         return result is PolicyWriteResult.Recorded
     }
+
+    /**
+     * The denial a conflict wrote, while it is still the last word of this device.
+     *
+     * A denial of the control plane is recognised by its origin and its authority, so a deny of the person that came
+     * later is never read as the denial of a conflict.
+     */
+    override fun conflictDenial(
+        session: PolicySessionKey,
+        capability: PolicyCapability,
+        subject: String,
+    ): PolicyChange? = decidingChange(session, capability, subject)?.takeIf {
+        it.effect == PolicyEffect.DENY &&
+            it.authority == PolicyAuthority.CANONICAL &&
+            it.origin == PolicyChange.ORIGIN_CONTROL_PLANE
+    }
+
+    override fun restoreAfterConflictResolution(
+        session: PolicySessionKey,
+        capability: PolicyCapability,
+        subject: String,
+        authority: PolicyAuthority,
+        expiresAt: String?,
+    ): Boolean {
+        val result = store.policyOperator().restoreAfterConflictResolution(
+            session = session,
+            capability = capability,
+            subject = subject,
+            authority = authority,
+            expiresAt = expiresAt,
+        )
+        return result is PolicyWriteResult.Recorded
+    }
+
+    override fun limitExpiryByControlPlane(
+        session: PolicySessionKey,
+        capability: PolicyCapability,
+        expiresAt: String?,
+    ): Boolean = store.limitExpiryByControlPlane(session, capability, expiresAt) is PolicyTermLimitOutcome.Stricter
+
+    override fun nowMillis(): Long = clock.nowMillis()
 }

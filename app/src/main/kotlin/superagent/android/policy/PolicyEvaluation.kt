@@ -26,8 +26,17 @@ internal object PolicyEvaluation {
         changes: List<PolicyChange>,
         canonical: CanonicalPolicyProvider,
         configuration: PolicyScopeConfiguration,
+        clock: PolicyClock = PolicyClock.system(),
     ): PolicyDecision {
         val local = decidingChange(session, capability, subject, changes)
+
+        if (local != null && !inForce(local, clock)) {
+            // The last word of the session is an allow whose term ran out. It is a hard limit:
+            // the decision does not fall back to an older allow, to the policy of the control
+            // plane or to anything else, so an expired grant can never carry a call of a
+            // session, whatever the role, the Mandate or the ticket of the work say.
+            return PolicyDecision.denied(PolicyReason.EXPIRED, PolicySource.LOCAL_CHANGE, local)
+        }
 
         if (session.namespace == PolicySessionNamespace.LOCAL) {
             // A local task is separate from the control plane. Only the authority of this
@@ -82,6 +91,26 @@ internal object PolicyEvaluation {
             return PolicyDecision.denied(PolicyReason.LOCAL_GRANT_IS_NOT_CANONICAL, PolicySource.LOCAL_CHANGE, local)
         }
         return PolicyDecision.denied(remote.reason, PolicySource.DEFAULT)
+    }
+
+    /**
+     * True when the change is in force at the moment of the clock.
+     *
+     * A change without an expiry is always in force, so a grant of an earlier build keeps the
+     * meaning it always had. A deny is always in force as well: a revoke never runs out, so a
+     * deny that carried an expiry on the disk is read as the deny it is and never as an allow
+     * that comes back. An allow with an expiry is in force until that instant and not at it, so
+     * the moment the term is over the grant is over.
+     *
+     * An expiry that cannot be read as an instant is never in force. The store refuses such a
+     * value when it is written and refuses the line when it is read, so this is the last line of
+     * defence and not the rule a decision relies on.
+     */
+    fun inForce(change: PolicyChange, clock: PolicyClock = PolicyClock.system()): Boolean {
+        val expiresAt = change.expiresAt ?: return true
+        if (change.effect != PolicyEffect.ALLOW) return true
+        val at = PolicyExpiry.millisOf(expiresAt) ?: return false
+        return clock.nowMillis() < at
     }
 
     /**

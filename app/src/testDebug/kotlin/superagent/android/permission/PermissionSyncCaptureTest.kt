@@ -227,6 +227,110 @@ class PermissionSyncCaptureTest {
         assertNotEquals(result.records[0].record.changeId, result.records[1].record.changeId)
     }
 
+    @Test
+    fun anExactRevokeOfTheUserBecomesTheSubtractionOfThatOneResource() {
+        val result = captureOf(change(
+            revision = 1,
+            subject = "mcp__x__y",
+            effect = PolicyEffect.DENY,
+            origin = PolicyChange.ORIGIN_TRUSTED_EXACT_REVOKE,
+        ))
+
+        assertEquals(1, result.records.size)
+        val record = result.records.first().record
+        assertEquals(PermissionOperation.REVOKE_RESOURCE, record.operation)
+        // The record names the resource that goes away and never the resources that stay.
+        assertEquals(listOf("mcp__x__y"), record.resourceScope)
+        assertEquals("tool", record.capability)
+        assertEquals(PermissionScope.Canonical("worker-1"), record.scope)
+        assertNull(record.expiry)
+        assertNull(record.resolves)
+        assertTrue(record.isSendable())
+    }
+
+    @Test
+    fun anExactRevokeOfTheWholeCapabilityOrOfTheWholeSessionIsNotCarried() {
+        val blanket = captureOf(change(
+            revision = 1,
+            subject = null,
+            effect = PolicyEffect.DENY,
+            origin = PolicyChange.ORIGIN_TRUSTED_EXACT_REVOKE,
+        ))
+        assertTrue(blanket.records.isEmpty())
+        assertEquals("no-explicit-subject", blanket.skipped.first().reason)
+
+        val session = captureOf(change(
+            revision = 1,
+            capability = PolicyCapability.SESSION,
+            subject = null,
+            effect = PolicyEffect.DENY,
+            origin = PolicyChange.ORIGIN_TRUSTED_EXACT_REVOKE,
+        ))
+        assertTrue(session.records.isEmpty())
+        assertEquals("not-a-synced-capability", session.skipped.first().reason)
+    }
+
+    @Test
+    fun anExactRevokeWithoutACausalBaseStaysOnThisDevice() {
+        val local = PolicyChange.create(
+            scope = account,
+            request = PolicyChangeRequest(
+                session = PolicySessionKey.canonical("worker-1"),
+                capability = PolicyCapability.TOOL,
+                subject = "mcp__x__y",
+                effect = PolicyEffect.DENY,
+                note = "",
+                origin = PolicyChange.ORIGIN_TRUSTED_EXACT_REVOKE,
+            ),
+            revision = 1,
+            createdAt = "2026-01-01T00:00:00.000Z",
+            origin = PolicyChange.ORIGIN_TRUSTED_EXACT_REVOKE,
+        )
+
+        val result = captureOf(local)
+
+        assertTrue(result.records.isEmpty())
+        assertEquals("no-causal-base", result.skipped.first().reason)
+    }
+
+    @Test
+    fun anExactRevokeOfTheSameLocalChangeAlwaysDerivesTheSameIdentity() {
+        val first = captureOf(change(
+            revision = 1,
+            subject = "mcp__x__y",
+            effect = PolicyEffect.DENY,
+            origin = PolicyChange.ORIGIN_TRUSTED_EXACT_REVOKE,
+        )).records.first()
+        val again = captureOf(change(
+            revision = 1,
+            subject = "mcp__x__y",
+            effect = PolicyEffect.DENY,
+            origin = PolicyChange.ORIGIN_TRUSTED_EXACT_REVOKE,
+        )).records.first()
+
+        assertEquals(first.record.changeId, again.record.changeId)
+    }
+
+    @Test
+    fun anExactRevokeAndARetainListOfTheSameResourceAreTwoDifferentChanges() {
+        val exact = captureOf(change(
+            revision = 2,
+            subject = "mcp__x__y",
+            effect = PolicyEffect.DENY,
+            origin = PolicyChange.ORIGIN_TRUSTED_EXACT_REVOKE,
+        )).records.first()
+
+        val retained = captureOf(
+            change(revision = 1, subject = "mcp__x__y"),
+            change(revision = 2, subject = "mcp__x__z"),
+            change(revision = 3, subject = "mcp__x__y", effect = PolicyEffect.DENY),
+        ).records.last()
+
+        assertEquals(PermissionOperation.REVOKE_RESOURCE, exact.record.operation)
+        assertEquals(PermissionOperation.NARROW, retained.record.operation)
+        assertNotEquals(exact.record.changeId, retained.record.changeId)
+    }
+
     // ---------------------------------------------------------------- helpers
 
     /** One change of the policy of the account of this device. */

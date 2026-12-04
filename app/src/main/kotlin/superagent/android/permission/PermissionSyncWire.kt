@@ -181,13 +181,76 @@ internal object PermissionSyncWire {
 
     /** The body of one open conflict, as it is remembered on the disk. */
     fun encodeConflictView(conflict: PermissionConflictView): String {
-        val parts = ArrayList<String>(4)
+        val parts = ArrayList<String>(6)
         parts += "\"conflictId\":" + jsonString(conflict.conflictId)
         parts += "\"scopeKey\":" + jsonString(conflict.scopeKey)
         parts += "\"revision\":" + conflict.revision
         parts += "\"effective\":[" + conflict.effective.joinToString(separator = ",") { encodeGrant(it) } + "]"
         conflict.capability?.let { parts += "\"capability\":" + jsonString(it) }
+        if (conflict.branches.isNotEmpty()) {
+            parts += "\"branches\":[" + conflict.branches.joinToString(separator = ",") { encodeBranch(it) } + "]"
+        }
         return "{" + parts.joinToString(separator = ",") + "}"
+    }
+
+    /** The body of one side of a conflict, as it is remembered on the disk. */
+    private fun encodeBranch(branch: PermissionConflictBranchView): String {
+        val parts = ArrayList<String>(12)
+        parts += "\"changeId\":" + jsonString(branch.changeId)
+        parts += "\"deviceId\":" + jsonString(branch.deviceId)
+        parts += "\"operation\":" + jsonString(branch.operation.wire)
+        parts += "\"capability\":" + jsonString(branch.capability)
+        branch.app?.let { parts += "\"app\":" + jsonString(it) }
+        branch.appGroup?.let { parts += "\"appGroup\":" + jsonString(it) }
+        parts += "\"resourceScope\":" + jsonStringArray(branch.resourceScope)
+        branch.expiry?.let { parts += "\"expiry\":" + jsonString(it) }
+        parts += "\"createdAt\":" + jsonString(branch.createdAt)
+        branch.effectiveAfter?.let {
+            parts += "\"effectiveAfter\":[" + it.joinToString(separator = ",") { grant -> encodeGrant(grant) } + "]"
+        }
+        parts += "\"selectable\":" + branch.selectable
+        branch.unselectableReason?.let { parts += "\"unselectableReason\":" + jsonString(it) }
+        return "{" + parts.joinToString(separator = ",") + "}"
+    }
+
+    /**
+     * Reads the sides of one conflict.
+     *
+     * A side that cannot be read is not a side that is left out: the answer is refused as a whole, because an answer
+     * with one side less would look like a conflict with one side. A side that carries no state — which is what a
+     * control plane of an earlier build answers — is read as a side whose state is not known, and such a side may not
+     * be chosen.
+     */
+    fun decodeBranches(element: kotlinx.serialization.json.JsonElement?): List<PermissionConflictBranchView>? {
+        val array = element as? JsonArray ?: return null
+        val branches = ArrayList<PermissionConflictBranchView>(array.size)
+        for (item in array) {
+            val root = item as? JsonObject ?: return null
+            val changeId = root.text("changeId") ?: return null
+            val deviceId = root.text("deviceId") ?: return null
+            val operation = root.text("operation")?.let { PermissionOperation.of(it) } ?: return null
+            val capability = root.text("capability") ?: return null
+            val resourceScope = root.strings("resourceScope") ?: return null
+            val createdAt = root.text("createdAt") ?: return null
+            val effectiveAfter = if ("effectiveAfter" in root) root.grants("effectiveAfter") else null
+            val selectable = if ("selectable" in root) root.boolean("selectable") ?: return null else false
+            branches += PermissionConflictBranchView(
+                changeId = changeId,
+                deviceId = deviceId,
+                operation = operation,
+                capability = capability,
+                app = root.text("app"),
+                appGroup = root.text("appGroup"),
+                resourceScope = resourceScope,
+                expiry = root.text("expiry"),
+                createdAt = createdAt,
+                effectiveAfter = effectiveAfter,
+                // A side is selectable only when its real state is there and the control plane said so.
+                selectable = selectable && effectiveAfter != null,
+                unselectableReason = root.text("unselectableReason"),
+            )
+        }
+        return branches
     }
 
     /** Reads the permission objects that are remembered on the disk. */
@@ -223,12 +286,16 @@ internal object PermissionSyncWire {
             val scopeKey = entry.text("scopeKey") ?: return null
             val revision = entry.number("revision") ?: return null
             val effective = entry.grants("effective") ?: return null
+            // A file of an earlier build carries no side at all. It is read as a conflict whose sides are not known,
+            // and the screen then says that only the stricter state can be kept.
+            val branches = if ("branches" in entry) decodeBranches(entry["branches"]) ?: return null else emptyList()
             views += PermissionConflictView(
                 conflictId = conflictId,
                 scopeKey = scopeKey,
                 revision = revision,
                 effective = effective,
                 capability = entry.text("capability"),
+                branches = branches,
             )
         }
         return views
@@ -272,20 +339,47 @@ internal object PermissionSyncWire {
             val scopeKey = entry.text("scopeKey") ?: return null
             val conflictRevision = entry.number("revision") ?: return null
             val effective = entry.grants("effective") ?: return null
-            val branches = entry.array("branches")?.map { it as? JsonObject ?: return null }
-            val capability = branches?.takeIf { it.isNotEmpty() && it.all { branch ->
-                branch.text("app") == null && branch.text("appGroup") == null
-            } }?.map { it.text("capability") ?: return null }?.distinct()?.singleOrNull()
+            // Every side of the conflict travels with it: the control plane always names the branches, and an answer
+            // whose sides cannot be read is not an answer of the contract.
+            val branches = decodeBranches(entry["branches"]) ?: return null
+            val capability = branches.takeIf { it.isNotEmpty() && it.all { branch ->
+                branch.app == null && branch.appGroup == null
+            } }?.map { it.capability }?.distinct()?.singleOrNull()
             PermissionConflictView(
                 conflictId = conflictId,
                 scopeKey = scopeKey,
                 revision = conflictRevision,
                 effective = effective,
                 capability = capability,
+                branches = branches,
             )
         } ?: return null
         val confirmed = root.strings("confirmedChangeIds") ?: return null
+        // The receipts of the decisions the person made. A control plane of an earlier build does not name them, and
+        // their absence is read as "none": nothing of the old contract is taken away.
+        val resolutions = if ("resolutions" in root) {
+            root.array("resolutions")?.map { element ->
+                val entry = element as? JsonObject ?: return null
+                PermissionResolutionView(
+                    resolutionId = entry.text("resolutionId") ?: return null,
+                    conflictId = entry.text("conflictId") ?: return null,
+                    scopeKey = entry.text("scopeKey") ?: return null,
+                    choice = PermissionConflictChoice.of(entry.text("choice") ?: return null) ?: return null,
+                    revision = entry.number("revision") ?: return null,
+                )
+            } ?: return null
+        } else {
+            emptyList()
+        }
         val gap = if ("gap" in root) root.boolean("gap") ?: return null else false
+        // A control plane of an earlier build does not name this field at all. Its absence is
+        // read as "this control plane does not speak the restrict-only operation", so a change
+        // of that operation is never sent to it and never lost.
+        val exactResourceRevoke = if ("exactResourceRevoke" in root) {
+            root.boolean("exactResourceRevoke") ?: return null
+        } else {
+            false
+        }
         return PermissionPullResponse(
             installationEpoch = epoch,
             lastDeviceSeq = lastDeviceSeq,
@@ -296,6 +390,8 @@ internal object PermissionSyncWire {
             conflicts = conflicts,
             confirmedChangeIds = confirmed,
             gap = gap == true,
+            exactResourceRevoke = exactResourceRevoke,
+            resolutions = resolutions,
         )
     }
 
@@ -335,6 +431,10 @@ internal object PermissionSyncWire {
         val scope = decodeScope(root["scope"]) ?: return null
         val capability = root.text("capability") ?: return null
         val resourceScope = root.strings("resourceScope") ?: return null
+        if (operation == PermissionOperation.REVOKE_RESOURCE &&
+            (resourceScope.size != 1 || !isName(resourceScope.single()) || "expiry" in root ||
+                "resolves" in root || scope == PermissionScope.Global)
+        ) return null
         val evidence = root["userActionEvidence"] as? JsonObject ?: return null
         val evidenceType = evidence.text("type")?.let { PermissionEvidenceType.of(it) } ?: return null
         val createdAt = root.text("createdAt") ?: return null
@@ -504,6 +604,14 @@ internal enum class PermissionOperation(val wire: String) {
     REVOKE("revoke"),
     CHANGE_SCOPE("change_scope"),
     CHANGE_EXPIRY("change_expiry"),
+
+    /**
+     * The restrict-only subtraction of one exact resource of one existing grant.
+     *
+     * It is not a narrow: it names the resource that goes away and never the resources that
+     * stay, so it may be sent to a control plane that never saw the whole reach of the grant.
+     */
+    REVOKE_RESOURCE("revoke_resource"),
     ;
 
     companion object {
@@ -673,7 +781,18 @@ internal data class PermissionChangeRecord(
             (appGroup == null || PermissionSyncWire.isName(appGroup)) &&
             (expiry == null || PermissionSyncWire.isMoment(expiry)) &&
             PermissionSyncWire.isMoment(createdAt) &&
-            scopeIsSendable()
+            scopeIsSendable() &&
+            (operation != PermissionOperation.REVOKE_RESOURCE || isRestrictOnly())
+
+    /**
+     * True when a revoke of one resource says nothing but the one resource that goes away.
+     *
+     * The control plane reads the record against a closed schema and refuses a restrict-only
+     * record that names more than one resource, that carries an expiry, that resolves a
+     * conflict or that is about the user as a whole, so such a record is never put on the wire.
+     */
+    private fun isRestrictOnly(): Boolean =
+        resourceScope.size == 1 && expiry == null && resolves == null && scope !is PermissionScope.Global
 
     /** True when the permission object of the record may be sent. */
     private fun scopeIsSendable(): Boolean = when (val scope = scope) {
@@ -728,6 +847,34 @@ internal data class PermissionPullChange(
     val change: PermissionChangeRecord,
 )
 
+/** One side of an open conflict, as a device reads it. */
+internal data class PermissionConflictBranchView(
+    /** The identity of the change of this side. */
+    val changeId: String,
+    /** The device the change was made on. */
+    val deviceId: String,
+    /** What the change does. */
+    val operation: PermissionOperation,
+    val capability: String,
+    val app: String? = null,
+    val appGroup: String? = null,
+    /**
+     * The operand of the change, and never the state of this side.
+     *
+     * An `expand` names the resources it added and a `narrow` names the retain-list it was given. Neither of them is
+     * what the object would be in if that side won, so the screen never shows this list as the state of a side.
+     */
+    val resourceScope: List<String>,
+    val expiry: String? = null,
+    val createdAt: String,
+    /** The state the whole object would be in if this side won, or null when it is not known. */
+    val effectiveAfter: List<PermissionGrant>? = null,
+    /** Whether the person may choose this side. */
+    val selectable: Boolean = false,
+    /** The code that says why a side may not be chosen. */
+    val unselectableReason: String? = null,
+)
+
 /** One open conflict, as a device reads it. */
 internal data class PermissionConflictView(
     val conflictId: String,
@@ -735,6 +882,43 @@ internal data class PermissionConflictView(
     val revision: Long,
     val effective: List<PermissionGrant>,
     val capability: String? = null,
+    /**
+     * The two sides of the fork, exactly as the control plane wrote them.
+     *
+     * An empty list means the sides are not known: a file of an earlier build holds none, and the screen then offers
+     * only to keep the stricter state that is in force.
+     */
+    val branches: List<PermissionConflictBranchView> = emptyList(),
+) {
+    /** The identities of the branches, sorted, as a decision is bound to them. */
+    fun sortedBranchIds(): List<String> = branches.map { it.changeId }.sorted()
+}
+
+/** What the person may decide about one conflict. */
+internal enum class PermissionConflictChoice(val wire: String) {
+    /** The first of the two sides, in the order of their identities. */
+    BRANCH_A("branch_a"),
+
+    /** The second of the two sides, in the order of their identities. */
+    BRANCH_B("branch_b"),
+
+    /** The stricter state that is in force while the conflict waits. */
+    KEEP_STRICTER("keep_stricter"),
+    ;
+
+    companion object {
+        /** The choice of a wire value, or null when the value is not a choice. */
+        fun of(wire: String): PermissionConflictChoice? = values().firstOrNull { it.wire == wire }
+    }
+}
+
+/** The receipt of one decision of the person, as a device reads it. */
+internal data class PermissionResolutionView(
+    val resolutionId: String,
+    val conflictId: String,
+    val scopeKey: String,
+    val choice: PermissionConflictChoice,
+    val revision: Long,
 )
 
 /** The answer to a pull. */
@@ -748,6 +932,15 @@ internal data class PermissionPullResponse(
     val conflicts: List<PermissionConflictView>,
     val confirmedChangeIds: List<String>,
     val gap: Boolean,
+    /**
+     * Whether the control plane that answered speaks the restrict-only `revoke_resource`.
+     *
+     * False when the field is absent, which is what a control plane of an earlier build
+     * answers: this device then keeps a change of that operation in its own durable queue.
+     */
+    val exactResourceRevoke: Boolean = false,
+    /** The receipts of the decisions the person made, as the control plane published them. */
+    val resolutions: List<PermissionResolutionView> = emptyList(),
 )
 
 /**

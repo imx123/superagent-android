@@ -146,4 +146,13 @@ internal data class MemoryCandidateRecord(
     val receiptStatus: String,
     /** The name of the refusal of the control plane. Empty when it was accepted. */
     val reason: String,
+    /**
+     * What the control plane said was decided about the intent, when it said anything.
+     *
+     * It is one of [MemoryIngressReview] and nothing else, and it is empty when this device never
+     * learned: a record of an older build, a record that was never asked about, and a record whose
+     * answer was lost all stay empty, and an empty review is shown as unknown. **A record that
+     * says `submitted` is not a record that says `approved`**, and a receipt is not a review.
+     */
+    val review: String = "",
 )

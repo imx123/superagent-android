@@ -78,6 +78,9 @@ internal class PermissionSyncStore(private val directory: File) {
         /** The name of the file that holds the chain of the permission objects. */
         const val CHAINS_FILE_NAME = "chains.json"
 
+        /** The name of the file that holds the entries the conflicts took away. */
+        const val OVERLAY_FILE_NAME = "conflict-overlay.json"
+
         /** The salt of the digest of a partition. It is a constant, so the partition is stable. */
         private const val PARTITION_SALT = "superagent.permission.sync.partition.v1"
 
@@ -150,6 +153,43 @@ internal class PermissionSyncStore(private val directory: File) {
         if (revision <= state.policyCursor) return@synchronized state.policyCursor
         writeState(state.copy(policyCursor = revision))
         state.policyCursor
+    }
+
+    /**
+     * Whether the control plane this device last pulled from declared the restrict-only
+     * operation.
+     *
+     * The declaration is a fact of the control plane and not a counter of this process, so it
+     * is written down with the rest of the state: a screen that is rebuilt after the process
+     * died may then say that a queued revoke of one resource is waiting for a control plane
+     * that does not speak it yet. An answer that does not declare it turns the fact off again,
+     * because a deployment may be rolled back.
+     */
+    fun exactResourceRevokeSupported(): Boolean = synchronized(lock) { readState().exactResourceRevoke }
+
+    /** Remembers whether the control plane declared the restrict-only operation. */
+    fun observeExactResourceRevoke(supported: Boolean) = synchronized(lock) {
+        val state = readState()
+        if (state.exactResourceRevoke == supported) return@synchronized
+        writeState(state.copy(exactResourceRevoke = supported))
+    }
+
+    /**
+     * Whether the control plane this device last answered with reads a change of a term.
+     *
+     * The control plane of this schema carries `change_expiry`, so the answer is true until a
+     * control plane answers that it cannot read the record at all. A deployment may be rolled
+     * back, so the fact is written down with the rest of the state and it is turned off by an
+     * answer, never by a guess: a change of a term that a control plane cannot read waits in the
+     * durable queue of this device instead of being lost.
+     */
+    fun changeExpirySupported(): Boolean = synchronized(lock) { readState().changeExpiry }
+
+    /** Remembers whether the control plane reads a change of a term. */
+    fun observeChangeExpiry(supported: Boolean) = synchronized(lock) {
+        val state = readState()
+        if (state.changeExpiry == supported) return@synchronized
+        writeState(state.copy(changeExpiry = supported))
     }
 
     /** The number of the last change of this device. */
@@ -275,12 +315,39 @@ internal class PermissionSyncStore(private val directory: File) {
         target.delete()
     }
 
+    /**
+     * One consistent read only view of the durable state of this partition.
+     *
+     * The snapshot is for a reader that shows the state to the user and writes nothing. It is
+     * read under one lock, so the cursors, the queue and the permission objects belong to one
+     * moment and never to two.
+     *
+     * The snapshot says whether the state could be read at all. A file that is there and
+     * cannot be read, a queue entry that is damaged and a state of the permission objects that
+     * does not fit the contract are **not** read as an empty state: the snapshot is unreadable,
+     * so a reader can show that it does not know instead of showing a state that was never
+     * there. A file that was never written is an empty state and is readable.
+     */
+    fun readOnlySnapshot(): PermissionSyncReadOnlySnapshot = synchronized(lock) {
+        val state = readStateOrNull(strict = true) ?: return@synchronized PermissionSyncReadOnlySnapshot.UNREADABLE
+        val scopes = readScopeViewsOrNull() ?: return@synchronized PermissionSyncReadOnlySnapshot.UNREADABLE
+        val conflicts = readConflictViewsOrNull() ?: return@synchronized PermissionSyncReadOnlySnapshot.UNREADABLE
+        val pending = readPendingFiles(strict = true) ?: return@synchronized PermissionSyncReadOnlySnapshot.UNREADABLE
+        PermissionSyncReadOnlySnapshot(
+            readable = true,
+            pullCursor = state.pullCursor,
+            policyCursor = state.policyCursor,
+            pending = pending,
+            scopes = scopes,
+            conflicts = conflicts,
+            exactResourceRevoke = state.exactResourceRevoke,
+            changeExpiry = state.changeExpiry,
+        )
+    }
+
     /** The state of the permission objects, as this device knows it. */
     fun scopeViews(): List<PermissionScopeView> = synchronized(lock) {
-        val file = File(directory, SCOPES_FILE_NAME)
-        if (!file.isFile) return@synchronized emptyList()
-        val body = runCatching { file.readText(StandardCharsets.UTF_8) }.getOrNull() ?: return@synchronized emptyList()
-        PermissionSyncWire.decodeScopeViews(body) ?: emptyList()
+        readScopeViewsOrNull() ?: emptyList()
     }
 
     /** Writes the state of the permission objects. */
@@ -295,10 +362,7 @@ internal class PermissionSyncStore(private val directory: File) {
 
     /** The open conflicts, as this device knows them. */
     fun conflicts(): List<PermissionConflictView> = synchronized(lock) {
-        val file = File(directory, CONFLICTS_FILE_NAME)
-        if (!file.isFile) return@synchronized emptyList()
-        val body = runCatching { file.readText(StandardCharsets.UTF_8) }.getOrNull() ?: return@synchronized emptyList()
-        PermissionSyncWire.decodeConflictViews(body) ?: emptyList()
+        readConflictViewsOrNull() ?: emptyList()
     }
 
     /** Writes the open conflicts. */
@@ -311,6 +375,29 @@ internal class PermissionSyncStore(private val directory: File) {
         }
     }
 
+    /**
+     * The entries the open conflicts took away, as this device remembers them.
+     *
+     * A file that was never written is an empty overlay. A file that is damaged is an empty overlay as well **for the
+     * sync**, because the sync can still take a permission away; the consequence is only that a denial of a conflict
+     * is then never lifted, which is the safe side of the two.
+     */
+    fun conflictOverlay(): List<PermissionConflictOverlayEntry> = synchronized(lock) {
+        val file = File(directory, OVERLAY_FILE_NAME)
+        if (!file.isFile) return@synchronized emptyList()
+        val body = runCatching { file.readText(StandardCharsets.UTF_8) }.getOrNull() ?: return@synchronized emptyList()
+        return@synchronized PermissionConflictOverlay.decode(body).orEmpty()
+    }
+
+    /** Writes the entries the conflicts took away; the overlay is bounded, so the oldest entries are dropped first. */
+    fun putConflictOverlay(entries: List<PermissionConflictOverlayEntry>) {
+        synchronized(lock) {
+            writeAtomically(File(directory, OVERLAY_FILE_NAME), PermissionConflictOverlay.encode(
+                PermissionConflictOverlay.bounded(entries),
+            ))
+        }
+    }
+
     // ------------------------------------------------------------------ state
 
     /** The small state of the sync: the epoch, the cursors and the number of the device. */
@@ -319,21 +406,36 @@ internal class PermissionSyncStore(private val directory: File) {
         val pullCursor: Long,
         val policyCursor: Long,
         val lastDeviceSeq: Long,
+        val exactResourceRevoke: Boolean = false,
+        val changeExpiry: Boolean = true,
     )
 
     /** Reads the small state. A file of an older build is read with the defaults of the fields it misses. */
-    private fun readState(): SyncState {
+    private fun readState(): SyncState = readStateOrNull() ?: SyncState(null, 0L, 0L, 0L)
+
+    /**
+     * Reads the small state, or null when a state file is there and cannot be read.
+     *
+     * A file that was never written is an empty state, so it is not a failure.
+     */
+    private fun readStateOrNull(strict: Boolean = false): SyncState? {
         val file = File(directory, STATE_FILE_NAME)
-        if (!file.isFile) return SyncState(null, 0L, 0L, 0L)
-        val body = runCatching { file.readText(StandardCharsets.UTF_8) }.getOrNull()
-            ?: return SyncState(null, 0L, 0L, 0L)
-        val root = runCatching { Json.parseToJsonElement(body) as? JsonObject }.getOrNull()
-            ?: return SyncState(null, 0L, 0L, 0L)
+        if (!file.exists()) return SyncState(null, 0L, 0L, 0L)
+        val body = runCatching { file.readText(StandardCharsets.UTF_8) }.getOrNull() ?: return null
+        val root = runCatching { Json.parseToJsonElement(body) as? JsonObject }.getOrNull() ?: return null
+        if (strict && listOf("pullCursor", "policyCursor", "lastDeviceSeq").any {
+            root.containsKey(it) && root.number(it) == null
+        }) return null
         return SyncState(
             epoch = root.text("epoch"),
             pullCursor = root.number("pullCursor") ?: 0L,
             policyCursor = root.number("policyCursor") ?: 0L,
             lastDeviceSeq = root.number("lastDeviceSeq") ?: 0L,
+            exactResourceRevoke = root.boolean("exactResourceRevoke") ?: false,
+            // A state file of an earlier build says nothing about a change of a term, and the
+            // control plane of this schema carries the operation, so the fact is true until a
+            // control plane answers that it cannot read the record.
+            changeExpiry = root.boolean("changeExpiry") ?: true,
         )
     }
 
@@ -343,7 +445,9 @@ internal class PermissionSyncStore(private val directory: File) {
             "\"epoch\":" + (state.epoch?.let { PermissionSyncWire.jsonString(it) } ?: "null") + "," +
             "\"pullCursor\":" + state.pullCursor + "," +
             "\"policyCursor\":" + state.policyCursor + "," +
-            "\"lastDeviceSeq\":" + state.lastDeviceSeq +
+            "\"lastDeviceSeq\":" + state.lastDeviceSeq + "," +
+            "\"exactResourceRevoke\":" + state.exactResourceRevoke + "," +
+            "\"changeExpiry\":" + state.changeExpiry +
             "}"
         writeAtomically(File(directory, STATE_FILE_NAME), body)
     }
@@ -354,18 +458,43 @@ internal class PermissionSyncStore(private val directory: File) {
     // ---------------------------------------------------------------- pending
 
     /** The changes that wait to be sent, in the order of their numbers. */
-    private fun readPendingLocked(): List<PermissionSyncPending> {
+    private fun readPendingLocked(): List<PermissionSyncPending> = readPendingFiles(strict = false).orEmpty()
+
+    /**
+     * The changes that wait to be sent, or null when the queue cannot be read as a whole.
+     *
+     * The display treats a damaged entry as unknown. The sync client can still send intact entries.
+     */
+    private fun readPendingFiles(strict: Boolean): List<PermissionSyncPending>? {
         val directory = File(directory, PENDING_DIRECTORY_NAME)
-        val files = directory.listFiles() ?: return emptyList()
+        if (!directory.exists()) return emptyList()
+        val files = directory.listFiles() ?: return null
         val pending = ArrayList<PermissionSyncPending>()
         for (file in files) {
             if (!file.isFile) continue
             if (file.name.endsWith(STAGING_SUFFIX)) continue
-            val record = readPending(file) ?: continue
-            pending += record
+            val record = readPending(file)
+            if (record == null && strict) return null
+            if (record != null) pending += record
         }
         pending.sortWith(compareBy({ it.deviceSeq }, { it.changeId }))
         return pending
+    }
+
+    /** The permission objects, or null when a file of them is there and cannot be read. */
+    private fun readScopeViewsOrNull(): List<PermissionScopeView>? {
+        val file = File(directory, SCOPES_FILE_NAME)
+        if (!file.exists()) return emptyList()
+        val body = runCatching { file.readText(StandardCharsets.UTF_8) }.getOrNull() ?: return null
+        return PermissionSyncWire.decodeScopeViews(body)
+    }
+
+    /** The open conflicts, or null when a file of them is there and cannot be read. */
+    private fun readConflictViewsOrNull(): List<PermissionConflictView>? {
+        val file = File(directory, CONFLICTS_FILE_NAME)
+        if (!file.exists()) return emptyList()
+        val body = runCatching { file.readText(StandardCharsets.UTF_8) }.getOrNull() ?: return null
+        return PermissionSyncWire.decodeConflictViews(body)
     }
 
     /** Reads one pending change. A file that is damaged is skipped, never read as a change. */
@@ -456,6 +585,47 @@ internal class PermissionSyncStore(private val directory: File) {
     }
 }
 
+/**
+ * One read only view of the durable state of the permission sync of one partition.
+ *
+ * The snapshot carries no secret: it holds the cursors, the number of the device, the changes
+ * that wait to be sent, the permission objects and the open conflicts. It is a copy, so a
+ * reader may hold it for as long as it likes without holding the lock of the store.
+ *
+ * A snapshot whose [readable] is false carries nothing: the state of the partition could not
+ * be read as a whole, so a reader has to show that it does not know.
+ */
+internal data class PermissionSyncReadOnlySnapshot(
+    /** True when the whole state of the partition could be read. */
+    val readable: Boolean,
+    /** The converged version this device knows. */
+    val pullCursor: Long,
+    /** The revision of the local change log the capture has read. */
+    val policyCursor: Long,
+    /** The changes that wait to be sent, in the order of their numbers. */
+    val pending: List<PermissionSyncPending>,
+    /** The permission objects, as this device knows them. */
+    val scopes: List<PermissionScopeView>,
+    /** The open conflicts, as this device knows them. */
+    val conflicts: List<PermissionConflictView>,
+    /** Whether the control plane this device last pulled from declared the restrict-only operation. */
+    val exactResourceRevoke: Boolean = false,
+    /** Whether the control plane this device last answered with reads a change of a term. */
+    val changeExpiry: Boolean = true,
+) {
+    companion object {
+        /** The snapshot of a partition whose state could not be read. */
+        val UNREADABLE = PermissionSyncReadOnlySnapshot(
+            readable = false,
+            pullCursor = 0L,
+            policyCursor = 0L,
+            pending = emptyList(),
+            scopes = emptyList(),
+            conflicts = emptyList(),
+        )
+    }
+}
+
 /** Raised when the state of the permission sync cannot be read or cannot be written. */
 internal class PermissionSyncStoreException(
     message: String,
@@ -480,4 +650,11 @@ private fun JsonObject.number(name: String): Long? {
     val text = element.content
     if (text.isEmpty() || !text.all { it in '0'..'9' }) return null
     return text.toLongOrNull()
+}
+
+/** The boolean of a field, or null when the field is not a boolean. */
+private fun JsonObject.boolean(name: String): Boolean? {
+    val element = this[name] as? JsonPrimitive ?: return null
+    if (element.isString) return null
+    return element.content.toBooleanStrictOrNull()
 }

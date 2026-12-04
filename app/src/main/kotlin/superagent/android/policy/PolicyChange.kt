@@ -47,6 +47,18 @@ internal data class PolicyChange(
     /** A short note of the user, never a secret. */
     val note: String,
     val syncBaseRevision: Long? = null,
+    /**
+     * When the allow of this change runs out, or null when it never runs out.
+     *
+     * The field is optional and it is written **after** every field the log has always carried,
+     * so a line of an earlier build is read exactly as it was read before and keeps the
+     * identity it always had. An expiry is only ever an instant; there is no special date for
+     * "never", so a grant without the field is a permanent grant.
+     *
+     * An expiry belongs to an allow. A deny never runs out: a revoke that expired would open
+     * again on its own, so the writer refuses to write one and the rules never read one.
+     */
+    val expiresAt: String? = null,
 ) {
     /** The session the change is about. */
     val session: PolicySessionKey get() = PolicySessionKey(namespace, sessionId)
@@ -67,6 +79,9 @@ internal data class PolicyChange(
         body.put("origin", origin)
         body.put("note", note)
         syncBaseRevision?.let { body.put("syncBaseRevision", it) }
+        // The expiry is the last field of the line, so the order of the fields an earlier build
+        // wrote never changes.
+        expiresAt?.let { body.put("expiresAt", it) }
         return body.build()
     }
 
@@ -85,8 +100,55 @@ internal data class PolicyChange(
          */
         const val ORIGIN_TRUSTED_UI = "trusted-ui"
 
+        /**
+         * The origin of the change of the user who took **one exact resource** of one capability
+         * of one canonical session back on the private screen.
+         *
+         * It is a second trusted origin and not a new one: the field is the same signed and
+         * persisted `origin` the log has always carried, and the identity of a change is still
+         * derived without it, so a change of an earlier build keeps the identity it always had
+         * and a capture that runs again after a crash never derives a new identity for an
+         * action that already happened.
+         *
+         * The sync reads this origin as exactly one thing: the user named one resource of one
+         * exposed capability of a canonical session, and that resource goes away. A change of
+         * `trusted-ui` keeps the meaning it always had — a grant, a revoke of a whole session or
+         * a revoke of a whole capability — and is never read as a subtraction of one resource.
+         */
+        const val ORIGIN_TRUSTED_EXACT_REVOKE = "trusted-ui-exact-revoke"
+
+        /**
+         * The origin of the change of the user who set, shortened, extended or took away the
+         * **term** of one allow of one canonical session on the private screen.
+         *
+         * It is a third trusted origin and not a new field: it is the same signed and persisted
+         * `origin` the log has always carried, and the identity of a change is still derived
+         * without it, so a change of an earlier build keeps the identity it always had.
+         *
+         * The sync reads this origin as exactly one thing: the user changed the term of an
+         * allow. It is never read as a grant, as a revoke, as a retain-list or as a subtraction
+         * of one resource. A term of one single resource is not a term of the whole capability,
+         * so it is kept on this device and is never sent.
+         */
+        const val ORIGIN_TRUSTED_EXPIRY = "trusted-ui-expiry"
+
         /** The origin a change of the control plane carries. The control plane writes none yet. */
         const val ORIGIN_CONTROL_PLANE = "control-plane"
+
+        /**
+         * The origin of the allow that lifts the temporary narrowing one conflict caused.
+         *
+         * A conflict is a fork: while it waits for the person, the stricter of the two sides is in force and this device
+         * takes away what the stricter state does not hold. That taking away is a **temporary** one, and it is written
+         * with the origin of the control plane. When the person decided and the control plane publishes the state of the
+         * chosen side, the entries that were taken away *only because of that conflict* and that the chosen side holds
+         * again are written back with this origin.
+         *
+         * It is not a decision of the user and it is never captured as one: the sync reads only the trusted origins of
+         * the screen, so a restore is never sent to the control plane as a new intention. It carries the authority the
+         * entry had before the conflict took it away, so it restores what was there and never more.
+         */
+        const val ORIGIN_CONFLICT_RESOLUTION = "conflict-resolution"
 
         /** The largest accepted length of the subject of a change. */
         const val MAX_SUBJECT_LENGTH = 1024
@@ -113,6 +175,9 @@ internal data class PolicyChange(
             "note",
         )
 
+        /** The fields a line of the log may carry on top of the ones every line carries. */
+        private val OPTIONAL_FIELDS = setOf("syncBaseRevision", "expiresAt")
+
         /**
          * Builds a change with a stable identity.
          *
@@ -136,6 +201,7 @@ internal data class PolicyChange(
                 effect = request.effect,
                 authority = request.authority,
                 syncBaseRevision = request.syncBaseRevision,
+                expiresAt = request.expiresAt,
             )
             return PolicyChange(
                 changeId = changeId,
@@ -151,6 +217,7 @@ internal data class PolicyChange(
                 origin = origin,
                 note = request.note,
                 syncBaseRevision = request.syncBaseRevision,
+                expiresAt = request.expiresAt,
             )
         }
 
@@ -168,9 +235,20 @@ internal data class PolicyChange(
             } catch (failure: Exception) {
                 null
             } ?: return null
-            if (root.keys != FIELDS && root.keys != FIELDS + "syncBaseRevision") return null
+            // Every field every line carries has to be there, and no other field than the
+            // optional ones may be. A line of an earlier build carries neither optional field
+            // and is read exactly as it was read before.
+            if (!root.keys.containsAll(FIELDS)) return null
+            if (root.keys.any { it !in FIELDS && it !in OPTIONAL_FIELDS }) return null
             val syncBaseRevision = if ("syncBaseRevision" in root) {
                 root.number("syncBaseRevision")?.takeIf { it >= 0L } ?: return null
+            } else null
+            // An expiry that is not an instant is not an expiry: the line is not a change, so a
+            // value that was made up on the disk can never close or open a grant.
+            val expiresAt = if ("expiresAt" in root) {
+                val text = root.text("expiresAt") ?: return null
+                if (!PolicyExpiry.isInstant(text)) return null
+                text
             } else null
 
             val changeId = root.text("changeId") ?: return null
@@ -212,10 +290,12 @@ internal data class PolicyChange(
                 origin = origin,
                 note = note,
                 syncBaseRevision = syncBaseRevision,
+                expiresAt = expiresAt,
             )
             // The identity of the body has to be the identity that is derived from the values
             // of the body, so a body that was changed on the disk cannot keep an identity it
-            // does not own.
+            // does not own. The expiry is part of the values a change with an expiry is
+            // identified by, so an expiry that was changed on the disk is not a change either.
             val derived = deriveId(
                 scopeDigest = scopeDigest,
                 revision = revision,
@@ -225,6 +305,7 @@ internal data class PolicyChange(
                 effect = effect,
                 authority = authority,
                 syncBaseRevision = syncBaseRevision,
+                expiresAt = expiresAt,
             )
             if (derived != changeId) return null
             return change
@@ -246,6 +327,7 @@ internal data class PolicyChange(
             effect: PolicyEffect,
             authority: PolicyAuthority,
             syncBaseRevision: Long? = null,
+            expiresAt: String? = null,
         ): String = "chg-" + NodeDigest.sha256Hex(
             listOf(
                 scopeDigest,
@@ -256,7 +338,14 @@ internal data class PolicyChange(
                 effect.wire,
                 authority.wire,
             ).let { fields ->
-                if (syncBaseRevision == null) fields else fields + syncBaseRevision.toString()
+                // The optional values are appended in one fixed order, so a change of an
+                // earlier build — which carries neither of them — keeps the identity it always
+                // had, and a change that carries one of them can never be read as a change
+                // that carries another.
+                val extra = ArrayList<String>(2)
+                if (syncBaseRevision != null) extra += syncBaseRevision.toString()
+                if (expiresAt != null) extra += expiresAt
+                if (extra.isEmpty()) fields else fields + extra
             }.joinToString(separator = "|"),
         ).substring(0, IDENTITY_LENGTH)
 
@@ -297,6 +386,14 @@ internal data class PolicyChangeRequest(
      */
     val origin: String = PolicyChange.ORIGIN_LOCAL_OPERATOR,
     val syncBaseRevision: Long? = null,
+    /**
+     * When the allow of this change runs out, or null when it never runs out.
+     *
+     * The store checks the value before it writes anything: an expiry that is not an instant is
+     * refused, and an expiry on a deny is refused as well, because a revoke that ran out would
+     * open again on its own.
+     */
+    val expiresAt: String? = null,
 ) {
     init {
         require(subject == null || subject.length <= PolicyChange.MAX_SUBJECT_LENGTH) {

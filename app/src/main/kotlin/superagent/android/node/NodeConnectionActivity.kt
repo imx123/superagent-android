@@ -32,6 +32,10 @@ import superagent.android.BuildConfig
 import superagent.android.memory.candidate.MemoryCandidateActivity
 import superagent.android.memory.candidate.MemoryCandidateStatus
 import superagent.android.memory.candidate.MemoryQueueState
+import superagent.android.local.interactive.LocalTaskActivity
+import superagent.android.local.intent.WorkIntentActivity
+import superagent.android.nativeschedule.LocalReminderActivity
+import superagent.android.nativecapability.NativeToolsActivity
 
 /**
  * The screen that provisions the node credential and that starts and stops the node
@@ -315,6 +319,43 @@ class NodeConnectionActivity : Activity() {
             text = "记忆"
             setOnClickListener { openMemoryScreen() }
         })
+        column.addView(Button(this).apply {
+            text = "本地任务"
+            setOnClickListener { openLocalTaskScreen() }
+        })
+        column.addView(Button(this).apply {
+            text = "本机工具"
+            setOnClickListener { openNativeToolsScreen() }
+        })
+        column.addView(Button(this).apply {
+            text = "本机提醒"
+            setOnClickListener { startActivity(Intent(this@NodeConnectionActivity, LocalReminderActivity::class.java)) }
+        })
+        column.addView(Button(this).apply {
+            text = "提交到控制面"
+            setOnClickListener { startActivity(Intent(this@NodeConnectionActivity, WorkIntentActivity::class.java)) }
+        })
+    }
+
+    /**
+     * Opens the screen of the native tools of this device.
+     *
+     * The screen is not exported and it takes nothing from the intent that opens it, so a
+     * grant, a selection and a start can only come from the taps of the person who holds the
+     * phone.
+     */
+    private fun openNativeToolsScreen() {
+        startActivity(Intent(this, NativeToolsActivity::class.java))
+    }
+
+    /**
+     * Opens the screen of the local tasks of this device.
+     *
+     * The screen needs no enrollment and no control plane, so it stays reachable while the node
+     * is not connected. It is not exported and it takes nothing from the intent that opens it.
+     */
+    private fun openLocalTaskScreen() {
+        startActivity(Intent(this, LocalTaskActivity::class.java))
     }
 
     /**

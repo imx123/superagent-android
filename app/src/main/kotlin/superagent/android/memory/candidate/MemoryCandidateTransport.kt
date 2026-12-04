@@ -59,7 +59,45 @@ internal data class MemoryIngressAnswer(
     val duplicate: Boolean = false,
     /** The name of the refusal of the control plane, when there was one. */
     val code: String = "",
+    /**
+     * What became of the review of the intent, when the control plane said.
+     *
+     * It is one of [MemoryIngressReview] and nothing else, and it is empty when the control plane
+     * was not asked about the review or did not answer. **A receipt is not a review**: [status]
+     * says that the candidate was received and where it waits, and only this says what was
+     * decided about it.
+     */
+    val review: String = "",
 )
+
+/**
+ * What became of the review of one intent, as the control plane names it.
+ *
+ * The list is closed. `unknown` is a real answer: the control plane cannot say what was decided
+ * about that intent, and this device shows that it does not know instead of guessing.
+ */
+internal object MemoryIngressReview {
+    /** The candidate still waits for a decision. */
+    const val PENDING = "pending"
+
+    /** A person decided for the candidate and it became a memory. */
+    const val APPROVED = "approved"
+
+    /** A person decided against the candidate. */
+    const val REJECTED = "rejected"
+
+    /** The control plane cannot say what was decided about the intent. */
+    const val UNKNOWN = "unknown"
+
+    /** The states of the list. */
+    val VALUES = setOf(PENDING, APPROVED, REJECTED, UNKNOWN)
+
+    /** True when the control plane will never say more about this intent than it said. */
+    fun isFinal(review: String): Boolean = review == APPROVED || review == REJECTED || review == UNKNOWN
+
+    /** The state, when it is one of the list, and an empty text otherwise. */
+    fun of(value: String?): String = if (value != null && value in VALUES) value else ""
+}
 
 /**
  * Reads the answer of the control plane to a candidate.
@@ -139,6 +177,29 @@ internal object MemoryIngressResponse {
         }
     }
 
+    /**
+     * The answer of the control plane to a question about the review of one intent.
+     *
+     * The door of the review answers with the state of the review and with nothing else, so the
+     * body is read for that one field. A state that is not one of the closed list is not read as
+     * a state at all: the answer is then treated as one that may be asked again, and this device
+     * keeps saying that it does not know.
+     */
+    fun classifyReview(status: Int, body: String): MemoryIngressAnswer {
+        val root = root(body)
+        val state = MemoryIngressReview.of(
+            (root?.get("state") as? JsonPrimitive)?.takeIf { it.isString }?.content,
+        )
+        return when {
+            status == 200 && state.isNotEmpty() ->
+                MemoryIngressAnswer(MemoryIngressOutcome.ACCEPTED, review = state)
+            status == 200 -> MemoryIngressAnswer(MemoryIngressOutcome.RETRYABLE)
+            status == 404 -> MemoryIngressAnswer(MemoryIngressOutcome.NOT_FOUND)
+            status == 401 || status == 403 -> MemoryIngressAnswer(MemoryIngressOutcome.CREDENTIAL_REFUSED)
+            else -> MemoryIngressAnswer(MemoryIngressOutcome.RETRYABLE)
+        }
+    }
+
     /** The outcome of a named refusal, or null when the name is not one of this protocol. */
     private fun outcomeOf(code: String): MemoryIngressOutcome? = when {
         code == "intent_closed" -> MemoryIngressOutcome.CLOSED
@@ -183,6 +244,15 @@ internal interface MemoryCandidateTransport : java.io.Closeable {
 
     /** Asks for the receipt of one intent and returns the answer of the control plane. */
     fun receipt(intentId: String): MemoryIngressAnswer
+
+    /**
+     * Asks what was decided about one intent of one installation of this device.
+     *
+     * The question names the installation that sent the intent, so the control plane may check
+     * that the intent really belongs to it. A door that does not know this question answers with
+     * the receipt, which carries no review: the caller then keeps saying that it does not know.
+     */
+    fun review(intentId: String, installationId: String): MemoryIngressAnswer = receipt(intentId)
 
     override fun close() {}
 }
@@ -235,6 +305,21 @@ internal class OkHttpMemoryCandidateTransport(private val config: NodeConnection
         return execute(request) { status, text -> MemoryIngressResponse.classifyReceipt(status, text) }
     }
 
+    override fun review(intentId: String, installationId: String): MemoryIngressAnswer {
+        if (!isMemoryToken(intentId) || !isMemoryToken(installationId)) {
+            // A name that is not an id of this protocol never reaches the network.
+            return MemoryIngressAnswer(MemoryIngressOutcome.RETRYABLE, code = "invalid_request")
+        }
+        val request = Request.Builder()
+            .url(reviewUrl(intentId, installationId))
+            .header("Authorization", "Bearer ${config.credential}")
+            .header("Accept", "application/json")
+            .header("Cache-Control", "no-store")
+            .get()
+            .build()
+        return execute(request) { status, text -> MemoryIngressResponse.classifyReview(status, text) }
+    }
+
     override fun close() {
         client.dispatcher.executorService.shutdown()
         client.connectionPool.evictAll()
@@ -252,6 +337,13 @@ internal class OkHttpMemoryCandidateTransport(private val config: NodeConnection
     /** The door of the receipt of one intent of this node. */
     private fun intentUrl(intentId: String): HttpUrl = candidatesUrl().newBuilder()
         .addPathSegment(intentId)
+        .build()
+
+    /** The door of the review of one intent of one installation of this node. */
+    private fun reviewUrl(intentId: String, installationId: String): HttpUrl = candidatesUrl().newBuilder()
+        .addPathSegment(intentId)
+        .addPathSegment("review")
+        .addQueryParameter("installationId", installationId)
         .build()
 
     /** Runs one request and reads the answer of the control plane. */

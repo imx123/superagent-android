@@ -323,6 +323,126 @@ class PhoneUsePolicyGatewayTest {
         assertEquals(PhoneUseRefusal.TARGET_NOT_FOREGROUND, decision.refusal)
     }
 
+    @Test
+    fun anObservationOfTheTargetIsAllowed() {
+        val store = storeOfAuthorizedScope()
+        store.policyOperator().allow(session, PolicyCapability.PHONE_USE, target.token)
+        val gateway = newGateway(store = store, windows = FixedWindows(listOf(layer(target.packageName, order = 0, windowId = 7))))
+
+        val decision = gateway.authorize(session, PhoneUseAction.Observe, target.packageName)
+
+        assertTrue(decision.allowed)
+        assertNull(decision.refusal)
+    }
+
+    @Test
+    fun anObservationOfAWindowThePlatformDidNotNameIsRefused() {
+        val store = storeOfAuthorizedScope()
+        store.policyOperator().allow(session, PolicyCapability.PHONE_USE, target.token)
+        val gateway = newGateway(store = store)
+
+        val decision = gateway.authorize(session, PhoneUseAction.Observe, target.packageName)
+
+        assertFalse(decision.allowed)
+        assertEquals(PhoneUseRefusal.WINDOW_UNKNOWN, decision.refusal)
+    }
+
+    @Test
+    fun anObservationOfAWindowThatIsNotAWindowOfAnAppIsRefused() {
+        val store = storeOfAuthorizedScope()
+        store.policyOperator().allow(session, PolicyCapability.PHONE_USE, target.token)
+        val gateway = newGateway(
+            store = store,
+            windows = FixedWindows(
+                listOf(layer(target.packageName, order = 0, type = PhoneUseWindowType.OTHER, windowId = 7)),
+            ),
+        )
+
+        val decision = gateway.authorize(session, PhoneUseAction.Observe, target.packageName)
+
+        assertFalse(decision.allowed)
+        assertEquals(PhoneUseRefusal.WINDOW_NOT_APPLICATION, decision.refusal)
+    }
+
+    @Test
+    fun anActionUnderTheKeyboardOfTheUserIsRefused() {
+        val store = storeOfAuthorizedScope()
+        store.policyOperator().allow(session, PolicyCapability.PHONE_USE, target.token)
+        val gateway = newGateway(
+            store = store,
+            windows = FixedWindows(
+                listOf(
+                    layer(
+                        packageName = "com.example.keyboard",
+                        order = 0,
+                        type = PhoneUseWindowType.INPUT_METHOD,
+                        bounds = PhoneUseBounds(0, 1000, 1000, 2000),
+                    ),
+                    layer(target.packageName, order = 1, windowId = 7),
+                ),
+            ),
+        )
+
+        val decision = gateway.authorize(session, PhoneUseAction.ScrollWindow(forward = true), target.packageName)
+
+        assertFalse(decision.allowed)
+        assertEquals(PhoneUseRefusal.OVERLAY_PRESENT, decision.refusal)
+    }
+
+    @Test
+    fun aScrollOfTheWindowOfTheTargetIsAllowed() {
+        val store = storeOfAuthorizedScope()
+        store.policyOperator().allow(session, PolicyCapability.PHONE_USE, target.token)
+        val gateway = newGateway(store = store, windows = FixedWindows(listOf(layer(target.packageName, order = 0, windowId = 7))))
+
+        val decision = gateway.authorize(session, PhoneUseAction.ScrollWindow(forward = false), target.packageName)
+
+        assertTrue(decision.allowed)
+    }
+
+    @Test
+    fun aClickOnAResourceOfTheTargetIsAllowed() {
+        val store = storeOfAuthorizedScope()
+        store.policyOperator().allow(session, PolicyCapability.PHONE_USE, target.token)
+        val gateway = newGateway(store = store, windows = FixedWindows(listOf(layer(target.packageName, order = 0, windowId = 7))))
+
+        val decision = gateway.authorize(
+            session,
+            PhoneUseAction.ClickResource("${target.packageName}:id/ok"),
+            target.packageName,
+        )
+
+        assertTrue(decision.allowed)
+    }
+
+    @Test
+    fun aClickOnAResourceOfAnotherAppIsRefused() {
+        val store = storeOfAuthorizedScope()
+        store.policyOperator().allow(session, PolicyCapability.PHONE_USE, target.token)
+        val gateway = newGateway(store = store, windows = FixedWindows(listOf(layer(target.packageName, order = 0, windowId = 7))))
+
+        val decision = gateway.authorize(
+            session,
+            PhoneUseAction.ClickResource("com.example.other:id/ok"),
+            target.packageName,
+        )
+
+        assertFalse(decision.allowed)
+        assertEquals(PhoneUseRefusal.RESOURCE_NOT_IN_TARGET, decision.refusal)
+    }
+
+    @Test
+    fun aClickWithoutAResourceIsRefused() {
+        val store = storeOfAuthorizedScope()
+        store.policyOperator().allow(session, PolicyCapability.PHONE_USE, target.token)
+        val gateway = newGateway(store = store, windows = FixedWindows(listOf(layer(target.packageName, order = 0, windowId = 7))))
+
+        val decision = gateway.authorize(session, PhoneUseAction.ClickResource("   "), target.packageName)
+
+        assertFalse(decision.allowed)
+        assertEquals(PhoneUseRefusal.RESOURCE_NOT_IN_TARGET, decision.refusal)
+    }
+
     // ---------------------------------------------------------------- helpers
 
     private val accountScope = PolicyAppScope.account("https://node.example.ts.net", "node-a")
@@ -353,6 +473,7 @@ class PhoneUsePolicyGatewayTest {
         type: PhoneUseWindowType = PhoneUseWindowType.APPLICATION,
         isAccessibilityOverlay: Boolean = false,
         bounds: PhoneUseBounds = PhoneUseBounds(0, 0, 1000, 1000),
+        windowId: Int = PhoneUseWindowLayer.UNKNOWN_WINDOW_ID,
     ): PhoneUseWindowLayer = PhoneUseWindowLayer(
         packageName = packageName,
         className = packageName?.let { "$it.MainActivity" },
@@ -360,6 +481,7 @@ class PhoneUsePolicyGatewayTest {
         type = type,
         isAccessibilityOverlay = isAccessibilityOverlay,
         order = order,
+        windowId = windowId,
     )
 
     /** A resolver that always answers the same identity. */

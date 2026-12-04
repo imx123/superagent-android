@@ -153,6 +153,7 @@ internal class PermissionSyncCapture(
                     scope = PermissionScope.Canonical(change.sessionId),
                     capability = item.capability,
                     resourceScope = item.resourceScope,
+                    expiry = item.expiry,
                     userActionEvidence = PermissionEvidenceType.UI_INTERACTION_SESSION,
                     createdAt = change.createdAt,
                     syncStatus = PermissionClaimedStatus.APPLIED_LOCAL_PENDING_SYNC,
@@ -183,6 +184,57 @@ internal class PermissionSyncCapture(
      */
     private fun derive(change: PolicyChange, changes: List<PolicyChange>): List<Derived>? {
         if (change.namespace != PolicySessionNamespace.CANONICAL) return null
+        // The user changed the term of an allow. The wire carries the term of one **whole
+        // capability** of one permission object: `change_expiry` is applied to the grant of the
+        // capability and keeps the reach that grant already has. There is no shape on the wire
+        // for the term of one single resource of a capability, so a term of one resource is
+        // never sent: it may never become the term of every resource of that capability.
+        //
+        // A change of this origin is never read as anything else — not as a grant, not as an
+        // expansion, not as a retain-list and not as a subtraction of one resource.
+        if (change.origin == PolicyChange.ORIGIN_TRUSTED_EXPIRY) {
+            if (change.authority != PolicyAuthority.LOCAL) return null
+            if (!PermissionSyncWire.isIdentifier(change.sessionId)) return null
+            if (change.effect != PolicyEffect.ALLOW) return null
+            if (!SYNCED_CAPABILITIES.contains(change.capability)) return null
+            if (change.subject != null) return null
+            val expiry = change.expiresAt
+            if (expiry != null && !PermissionSyncWire.isMoment(expiry)) return null
+            return listOf(
+                Derived(
+                    chainKey = chainKey(change.sessionId, change.capability),
+                    capability = change.capability.wire,
+                    operation = PermissionOperation.CHANGE_EXPIRY,
+                    // The record names no resource: the control plane keeps the reach of the
+                    // grant and changes only its term.
+                    resourceScope = emptyList(),
+                    // An absent expiry is the absence of a term and never a special date, so
+                    // the record of a capability that is made permanent again carries no
+                    // expiry at all.
+                    expiry = expiry,
+                ),
+            )
+        }
+        // The user took one exact resource back. The wire carries that as the restrict-only
+        // operation: it names the resource that goes away and never the resources that stay, so
+        // the control plane never has to have seen the whole reach of the grant. Only an
+        // explicit deny of an exposed capability of a canonical session is read this way.
+        if (change.origin == PolicyChange.ORIGIN_TRUSTED_EXACT_REVOKE) {
+            if (change.authority != PolicyAuthority.LOCAL) return null
+            if (!PermissionSyncWire.isIdentifier(change.sessionId)) return null
+            if (change.effect != PolicyEffect.DENY || change.expiresAt != null) return null
+            if (!SYNCED_CAPABILITIES.contains(change.capability)) return null
+            val subject = change.subject ?: return null
+            if (!PermissionSyncWire.isName(subject)) return null
+            return listOf(
+                Derived(
+                    chainKey = chainKey(change.sessionId, change.capability),
+                    capability = change.capability.wire,
+                    operation = PermissionOperation.REVOKE_RESOURCE,
+                    resourceScope = listOf(subject),
+                ),
+            )
+        }
         // Only a change of the trusted screen of the policy is a decision of the user. The
         // runtime of a session never holds a writer of the store, the command of the control
         // plane never reaches the store, and the log of an earlier build carries another
@@ -272,6 +324,12 @@ internal class PermissionSyncCapture(
      * The answer comes from the rules of the store, so the reach of the change is the reach
      * the local gate really has, and not a guess about it. Only the changes up to the given
      * revision are read, so the reach is the reach of that moment.
+     *
+     * A term is deliberately **not** read here. The reach a retain-list keeps is the reach the
+     * user decided about, and a grant that ran out on this device was never taken away by the
+     * user: if it were left out here, a revoke of one resource would quietly send a narrowing
+     * that also drops the resource that only ran out, and the control plane would lose a
+     * resource the user never named. A term reaches the wire only through a change of its own.
      */
     private fun allowedSubjects(
         sessionId: String,
@@ -296,6 +354,28 @@ internal class PermissionSyncCapture(
     /** The reason why a change of the policy was not captured. */
     private fun reasonOf(change: PolicyChange): String = when {
         change.namespace != PolicySessionNamespace.CANONICAL -> "not-a-canonical-session"
+        change.origin == PolicyChange.ORIGIN_TRUSTED_EXPIRY -> when {
+            change.syncBaseRevision == null -> "no-causal-base"
+            change.authority != PolicyAuthority.LOCAL -> "not-the-authority-of-this-device"
+            !PermissionSyncWire.isIdentifier(change.sessionId) -> "unusable-session-id"
+            change.effect != PolicyEffect.ALLOW -> "not-a-grant"
+            change.capability !in SYNCED_CAPABILITIES -> "not-a-synced-capability"
+            // The term of one exact resource stays on this device: the wire has no shape for
+            // it, and it may never become the term of the whole capability.
+            change.subject != null -> "resource-expiry-is-device-local"
+            change.expiresAt != null && !PermissionSyncWire.isMoment(change.expiresAt) -> "unusable-expiry"
+            else -> "not-sendable"
+        }
+        change.origin == PolicyChange.ORIGIN_TRUSTED_EXACT_REVOKE -> when {
+            change.syncBaseRevision == null -> "no-causal-base"
+            change.authority != PolicyAuthority.LOCAL -> "not-the-authority-of-this-device"
+            !PermissionSyncWire.isIdentifier(change.sessionId) -> "unusable-session-id"
+            change.effect != PolicyEffect.DENY -> "not-a-revoke"
+            change.capability !in SYNCED_CAPABILITIES -> "not-a-synced-capability"
+            change.subject == null -> "no-explicit-subject"
+            !PermissionSyncWire.isName(change.subject) -> "unusable-subject"
+            else -> "not-sendable"
+        }
         change.origin != PolicyChange.ORIGIN_TRUSTED_UI -> "not-the-trusted-screen"
         change.syncBaseRevision == null -> "no-causal-base"
         change.authority != PolicyAuthority.LOCAL -> "not-the-authority-of-this-device"
@@ -329,5 +409,7 @@ internal class PermissionSyncCapture(
         val capability: String,
         val operation: PermissionOperation,
         val resourceScope: List<String>,
+        /** The term of the change, or null when the change carries none. */
+        val expiry: String? = null,
     )
 }

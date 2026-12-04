@@ -1,14 +1,53 @@
 # 项目交接说明 — superagent-android
 
+## 2026-12-04 Android Phase 6 主机交付与暂停点
+
+- 原生界面可执行、取消和查看本地任务与工具记录，记录可跨进程查看。已中断的历史任务不会自行重跑。工作意图可离线确认入队，重连按原 ID 查回执并同步。记忆页显示候选审核状态、实际下发与本地缓存状态。
+- 权限按会话和资源生效。可信界面可扩缩权、编辑范围和有效期、撤销及处理双端冲突。冲突页显示两端规则，可由当前安装密钥签署用户选择。同步传入的收紧会落盘并中断目标会话的运行中回合。单资源有效期在本机执行。
+- 原生日常能力已接入 Intent / HTTPS Deep Link、日历、通知摘要、系统文件及媒体选择、WorkManager 提醒和可降级的精确闹钟。Phone Use 提供有界界面结构和滚动，可对获准会话、应用和资源执行一次用户确认的点击，动作前核对窗口和覆盖层，动作后复核。调试包可截图，ADB 可用 adb shell content call --uri content://superagent.android.debug.adb --method phase6-status 读取验收状态。
+- 主机验收通过 79 个套件共 767 项，含真实 Kotlin / TypeScript 本机 HTTPS 的单资源撤销与跨节点工作意图回执对账。调试包 app/build/outputs/apk/debug/superagent-android-phase6-20261204-debug.apk 的包名为 superagent.android.debug，APK v2 签名通过，SHA-256 为 8D89B051962CC65F36773BFC8E847321CA7AE6117D3827F4414908EC97CB1117。
+- 按本轮暂停要求，在主机验证及签名检查后停。下一轮从同一包的真机验收开始，重点是系统授权缺失与撤回、双端冲突裁决、运行中撤权、精确闹钟降级、受保护窗口及分屏和悬浮层拒绝动作。本轮未装机。
+
+## 2026-12-04 Android Phase 6 原生日常能力与跨节点意图
+
+- 「节点连接」已接入「本机工具」「本机提醒」和「提交到控制面」。本机工具支持用户选定的 Intent / HTTPS 入口、Calendar Provider、通知摘要和系统 SAF/媒体选择。日历读取可由本人只授权给下一次本地回合。授权绑定会话及日历选择，回合结束后撤回。
+- 本机提醒经 WorkManager 持久调度。Android 允许精确闹钟时可走 AlarmManager，权限不足时页面显示大致时间。两条通知通道采用同一持久认领；系统拒绝通知时不会标为送达。
+- 手机可在离线时明确确认本人原话并入队，重连先查同 UUID 的回执，控制面以独立域签名验真并转交现有 Router。手机显示待发、接收和路由状态，不预造工单。
+- 权限页可为指定会话与规则编辑范围和有效期。本机到期即在下一次许可判定中拒绝，不回落到旧授权。单资源有效期仅本机，整项能力变更可用现有 change_expiry 同步。来向期限、裁决和运行中中断另有后续。
+- Android 70 个套件共 674 项全部通过（含精确撤销本机 HTTPS 联调）。控制面类型检查和 35 项定向测试通过。调试 APK 为 app/build/outputs/apk/debug/superagent-android-native-phase6-20261204-debug.apk，v2 签名通过，SHA-256 为 E7557FE9630E6850514CE371A274AF724770E7BBF0D8EFB0FB5CAD893CB6866B。实机系统授权、精确提醒和界面未验。
+
+## 2026-12-04 Android Phase 6 跨端单项撤销
+
+- 「权限管理」收回指定控制面会话的一项工具或应用资源，先落本机会话策略，重连后用原 change ID 同步。控制面只减去指定资源，保留其他资源和有效期。已有冲突仍待用户裁决。老控制面未声明支持时，手机保留原待发记录及序号。新版控制面仍能给旧客户端返回可读的权限快照。
+- Claude Code 用 MiniMax M4、low 实现，用时 6 分 53 秒。按 20 分钟检查点接手，复核时保留显式先前变更的因果检查，避免重放已经被较新授予替代的撤销。
+- Android 52 个套件共 548 项通过，含真 Kotlin 客户端进入本地离线待发、重开后经固定证书 HTTPS 提交到 TypeScript 控制面、丢回执并按原 ID 重提。控制面只收回目标资源，保留仅控制面知道的同能力资源、原有效期与另一会话。
+- 调试 APK 位于 app/build/outputs/apk/debug/superagent-android-exact-revoke-phase6-20261204-debug.apk，APK v2 签名通过。SHA-256 为 695E4A6E2677D06F1520EB698F2762FDBF1D21A3503B3A133CC0E99E2CDB05D5。本轮未装机。
+
+## 2026-12-04 Android Phase 6 权限管理
+
+- 「节点连接 → 权限管理」显示本机会话和当前配对账号的会话规则。可确认后撤销整段会话，也可收回一项手机现有的许可。换配对或目标规则变化后，旧确认会失效。应用包名授权按系统解析的准确应用身份和指定会话写入。
+- 单项收回立即写入手机的会话策略，后续调用会被拒绝。它仅作用于本机。现有线上缩权操作传的是整份保留清单，手机无法完整获知其中的其他资源，跨端单项收回还需要支持按指定资源撤销的同步语义。整段会话撤销仍走现有同步规则。
+- 控制面区块按当前配对读取持久同步游标、待发队列、上次拉取的权限和未决冲突。页面提供手动刷新并保留输入。出队记录没有可靠签收证据时显示未知，损坏的同步文件也显示状态未知。同步客户端仍可处理队列中完整的记录。
+- Claude Code 使用 MiniMax M4、low 在隔离源码快照实现，用时 5 分 4 秒。固定 20 分钟检查后由主代理独立审查，补上运行中会话的账号隔离、单项撤销边界和队列读取兼容性。Android 主机 51 个套件共 532 项全部通过。
+- 调试 APK 为 app/build/outputs/apk/debug/superagent-android-permissions-phase6-20261204-debug.apk，包名 superagent.android.debug，APK v2 签名校验通过。SHA-256 为 B93D2DEA37A9275CEB8972FFDF48017BC6CC06609C308D146FC4F4AFF8F64CD3。本轮未装机。真机界面、跨端单项撤销、有效期编辑和冲突分支裁决待续。
+
+## 2026-12-04 Phase 6 本地任务入口
+
+- 正常启动入口「节点连接 → 本地任务」支持输入、运行、取消、查看结果和近期记录。任务使用现有 `LocalTaskController` 向设备上配置的 HTTPS 模型发送请求，控制面断开时仍可运行。界面分别显示手机联网、控制面连接和模型配置状态。
+- 一次运行只接收一个请求。取消会停止在途模型请求，晚到的结果不会覆盖取消状态。应用进程内保留 20 条近期记录，退出进程后重新开始。首轮运行只调用模型，日常设备能力后续接入。
+- 「模型设置」复用现有 Keystore 存储及地址校验，保存设置时不会访问模型。调试版支持粘贴密钥和截图。有效期、范围和权限冲突裁决仍属 Phase 6 后续。Phase 4 原有两项真机验收继续推后。
+- 主机共 50 个套件、509 项通过。使用本机固定证书的 HTTPS 模型端点执行真实 Kotlin Runtime，确认返回结果并验证取消会关闭在途 HTTP 请求。本轮未装机，Android 界面和 Keystore 设置流程待真机验收。
+- 调试 APK 为 `app/build/outputs/apk/debug/superagent-android-local-task-phase6-20261204-debug.apk`，包名 `superagent.android.debug`，v2 签名通过。SHA-256 为 `891A951CE09DAAEBA820F1790F11A2FB2745514E3AB4CA242F52867D42ABDCB4`。
+
 ## 2026-12-03 独立仓库建立
 
-- 本目录已 `git init`（分支 `main`），首个提交 `754c823`：154 个文件、41,636 行，是此前无版本控制的全部源码。没有远端，尚未推送。
+- 独立仓库的分支为 `main`。首个提交 `754c823` 导入 154 个文件、41,636 行，随后以 `272e072` 补充交接文档。当前无远端。
 - 入库内容：`app/`（142 个文件）、`project_handoff.md`、`settings.gradle.kts`、`gradle.properties`、`.gitignore`、`.gitattributes`、中英文 `README.md` 与 `README.en.md`、GPL-3.0-or-later 的 `LICENSE`、Gradle 8.11.1 wrapper。
 - `.gitignore` 扩到覆盖 `.tmp/`、`.tmp-*`、探测脚本、`*.apk` 和 Android Studio 文件；这些文件仍在磁盘上，只是不入库。
 - 仓库级 git 身份设为 `imx123 <96425710+imx123@users.noreply.github.com>`，全局未配置。
 - 本轮没有跑 Gradle 构建：wrapper 由本机 Gradle 8.11.1 生成，下载地址与本机缓存一致。最近一次主机测试报告是 18:52 的 476 项通过，早于本次改动。
 - 第三方 NOTICE（`cc.noharry:agent-runtime`）仍待复核。
-- 下一步：建远端私有仓库并推送。线格式与 ADR 在控制面仓库的 `docs/roadmap/android-native/`。
+- 私有远端与推送安排待用户确认。线格式与 ADR 在控制面仓库的 `docs/roadmap/android-native/`。
 
 ## 2026-12-03 Phase 5B 原生记忆闭环
 
@@ -17,7 +56,10 @@
 - 主机回归 45 个套件、476 项通过。真实 Kotlin 和 TypeScript 控制面经本机 HTTPS 联调，通过离线持久入队、首个回执丢失后重开按原 ID 查回执、人工审核、实际 FTS5 中文离线检索、正文增量下载和删除后的对账。联调用 Windows JVM P-256 签名替代设备 Keystore。
 - 调试 APK 为 `app/build/outputs/apk/debug/superagent-android-memory-phase5b-20261203-debug.apk`，包名 `superagent.android.debug`，版本码 1，APK v2 签名通过。SHA-256 为 `32AFB8C80C8D4B64DDEA72E626AA8EE55C2EFCE8458FC474AFD506BCD13EDB1B`。
 - 调试包允许截图。ADB 使用 `adb shell content call --uri content://superagent.android.debug.adb --method memory-status` 查看状态、候选计数及最近同步时间。将方法改成 `memory-refresh` 可唤醒运行中的记忆客户端。
-- 真机待验 Android Keystore、原生界面与移动数据经 Tailscale 收发。Phase 4 的 JobScheduler 与系统重建节点服务仍按用户安排另验。
+- 一加 PJZ110（Android 17）的已安装 APK 与上述 SHA-256 一致。用户在原生页面亲自确认，ADB 记录到 1 条离线候选。Tailscale 无法建立 TCP 8443 后，临时经 USB 把原意图和原签名提交给同一隔离控制面。控制面验签通过，只接收 1 条待人工审核候选。审核后手机下载成功，真机 SQLite 有 1 条正文和 1 条中文 FTS5 命中。
+- 续验使用同一 APK、控制面数据库和 USB 证书。恢复前手机原库仍有 1 条记忆；USB 转发未开启且手机的验收端口不可达时，用户在原生「已审核记忆」界面用「青竹」查到原测试记忆。控制面删除后恢复 USB，客户端对账成功，真机 SQLite 正文和 FTS5 命中都变为 0，数据库文件不再含测试正文。
+- 移动数据经 Tailscale 复验通过。Windows 主机直接监听 8443 后，手机 TCP 探测通过。复用原节点、公钥和控制面，移除 USB 转发，使用 ADB 确认蜂窝和应用的 `tailscale0` 路由。手机完成注册、上传 1 条新签名候选、审核后的增量下载，以及删除后的正文和 FTS5 清理。已删除的旧意图被控制面拒绝，返回 HTTP 410。
+- 复验后已关闭隔离控制面及临时监听，通过 ADB 卸载 `superagent.android.debug` 并核对包已移除。Phase 4 的 JobScheduler 与系统重建节点服务仍按用户安排另验。
 
 ## 2026-12-03 Phase 5A 原生权限同步客户端
 

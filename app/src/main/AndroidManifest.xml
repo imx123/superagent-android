@@ -9,9 +9,20 @@
     <!--
         The normal permission of the platform for a job that survives a restart of the device.
         The job of a local trigger is persisted with it, so a scheduled trigger is not lost
-        when the device reboots. No exact alarm and no accessibility privilege is asked for.
+        when the device reboots. The separate reminder screen handles exact-alarm access.
     -->
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+    <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" />
+
+    <!--
+        The calendar of the device. The screen of the native tools shows that the two
+        permissions are missing and asks for them only after the user taps the button, and the
+        one local device tool checks the read permission again before every call. No broad
+        storage permission and no all files access is declared: documents and media are read
+        through the picker of the platform and the read grant the picker gives.
+    -->
+    <uses-permission android:name="android.permission.READ_CALENDAR" />
+    <uses-permission android:name="android.permission.WRITE_CALENDAR" />
 
     <!--
         The visibility of the apps of the device. The phone use of this build asks the platform
@@ -85,11 +96,132 @@
             android:launchMode="singleTop"
             android:windowSoftInputMode="adjustResize" />
 
+        <!--
+            The screen of the local tasks of this device.
+
+            It is not exported, it declares no intent filter and it reads nothing from the
+            intent that opens it, so a task and a setting can only come from the taps of the
+            person who holds the phone. The screen needs no enrollment and no control plane.
+        -->
+        <activity
+            android:name=".local.interactive.LocalTaskActivity"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden"
+            android:exported="false"
+            android:label="本地任务"
+            android:launchMode="singleTop"
+            android:windowSoftInputMode="adjustResize" />
+
+        <activity
+            android:name=".local.intent.WorkIntentActivity"
+            android:excludeFromRecents="true"
+            android:exported="false"
+            android:label="提交到控制面"
+            android:windowSoftInputMode="adjustResize" />
+
+        <activity
+            android:name=".nativeschedule.LocalReminderActivity"
+            android:excludeFromRecents="true"
+            android:exported="false"
+            android:label="本机提醒"
+            android:windowSoftInputMode="adjustResize" />
+
+        <receiver android:name=".nativeschedule.LocalReminderAlarmReceiver" android:exported="false" />
+        <receiver android:name=".nativeschedule.LocalReminderRecoveryReceiver" android:exported="false">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+                <action android:name="android.intent.action.TIME_SET" />
+                <action android:name="android.intent.action.TIMEZONE_CHANGED" />
+            </intent-filter>
+        </receiver>
+
         <activity
             android:name=".memory.downlink.ApprovedMemoryActivity"
             android:exported="false"
             android:label="已审核记忆"
             android:windowSoftInputMode="adjustResize" />
+
+        <!--
+            The screen of the native tools of this device.
+
+            It is not exported, it declares no intent filter and it reads nothing from the
+            intent that opens it, so a grant, a selection and a start can only come from the
+            taps of the person who holds the phone. The screen shows calendar titles, the
+            digests of notifications and the metadata of selected files, so the release build
+            protects the window from a screenshot. The debug build never sets the flag.
+        -->
+        <activity
+            android:name=".nativecapability.NativeToolsActivity"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden"
+            android:excludeFromRecents="true"
+            android:exported="false"
+            android:label="本机工具"
+            android:launchMode="singleTop"
+            android:windowSoftInputMode="adjustResize" />
+
+        <!--
+            The notification listener of this device.
+
+            The platform binds the service only after the user granted the notification access
+            by hand in the system settings, and it binds it with its own permission. The
+            service reads the notifications of the applications the user selected on the screen
+            of the native tools and keeps a bounded digest of them in the memory of this
+            process. It never uploads a notification and it offers no reply, no snooze and no
+            cancel.
+        -->
+        <service
+            android:name=".nativecapability.HostNotificationListenerService"
+            android:exported="false"
+            android:label="本机通知摘要"
+            android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
+            <intent-filter>
+                <action android:name="android.service.notification.NotificationListenerService" />
+            </intent-filter>
+        </service>
+
+        <!--
+            The trusted screen of the controlled phone use of this device.
+
+            It is not exported, it declares no intent filter and it reads nothing from the
+            intent that opens it, so the settings of the phone use, the allows of the clicks and
+            the withdraws of the user can only come from the taps of the person who holds the
+            phone. The model never opens this screen and never starts an authorization flow.
+        -->
+        <activity
+            android:name=".phoneuse.PhoneUseControlActivity"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden"
+            android:excludeFromRecents="true"
+            android:exported="false"
+            android:label="受控手机使用"
+            android:launchMode="singleTop"
+            android:windowSoftInputMode="adjustResize" />
+
+        <!--
+            The accessibility service of the controlled phone use.
+
+            The platform binds it only after the user turned it on by hand in the system
+            settings, and it binds it with its own signature permission, so no other app can
+            bind it. The service is exported because the system has to reach it, and the
+            permission is what keeps every other app out: the service answers no intent of its
+            own, it takes no command from a caller and it holds no session, no policy and no
+            target.
+
+            The service only reads the windows of the default display and performs the two
+            narrow actions the engine asks for. It never captures the screen, it never performs
+            a gesture and it never filters a key.
+        -->
+        <service
+            android:name=".phoneuse.PhoneUseAccessibilityService"
+            android:exported="true"
+            android:label="受控手机使用"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.accessibilityservice"
+                android:resource="@xml/phone_use_accessibility_service" />
+        </service>
 
         <service
             android:name=".node.NodeConnectionService"

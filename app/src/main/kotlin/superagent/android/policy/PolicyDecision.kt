@@ -51,6 +51,9 @@ internal object PolicyReason {
 
     /** The store could not be read, so the decision is denied. */
     const val STORE_UNREADABLE = "store-unreadable"
+
+    /** The allow that decided ran out, so the decision is denied. */
+    const val EXPIRED = "grant-expired"
 }
 
 /**

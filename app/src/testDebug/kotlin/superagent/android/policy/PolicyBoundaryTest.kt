@@ -85,22 +85,105 @@ class PolicyBoundaryTest {
     }
 
     @Test
-    fun theAppDeclaresNoAccessibilityService() {
+    fun theAccessibilityServiceIsBoundWithThePermissionOfTheSystemOnly() {
         val manifest = PolicySourceLocator.manifest()
         assertTrue("The manifest of the app could not be found", manifest.isFile)
 
         val text = manifest.readText()
-        assertFalse(
-            "The app must not declare an accessibility service",
-            text.contains("AccessibilityService"),
+        val index = text.indexOf("PhoneUseAccessibilityService")
+        assertTrue("The service of the phone use is not in the manifest", index >= 0)
+
+        val declaration = text.substring(
+            text.lastIndexOf("<service", index),
+            text.indexOf("</service>", index),
         )
-        assertFalse(
-            "The app must not bind an accessibility service",
-            text.contains("BIND_ACCESSIBILITY_SERVICE"),
+        assertTrue(
+            "Only the system may bind the service of the phone use",
+            declaration.contains("android:permission=\"android.permission.BIND_ACCESSIBILITY_SERVICE\""),
         )
         assertFalse(
             "The app must not capture the screen",
             text.contains("MediaProjection"),
+        )
+    }
+
+    @Test
+    fun theConfigurationOfTheServiceCapturesNothingAndGesturesNothing() {
+        val configuration = PolicySourceLocator.serviceConfiguration()
+        assertTrue("The configuration of the service could not be found", configuration.isFile)
+
+        val text = configuration.readText()
+        assertTrue(
+            "The service has to retrieve the interactive windows",
+            text.contains("android:accessibilityFlags=\"flagRetrieveInteractiveWindows\""),
+        )
+        assertTrue(
+            "The service must not take a screenshot",
+            text.contains("android:canTakeScreenshot=\"false\""),
+        )
+        assertTrue(
+            "The service must not perform a gesture",
+            text.contains("android:canPerformGestures=\"false\""),
+        )
+        for (forbidden in listOf("flagRequestFilterKeyEvents", "flagRequestTouchExplorationMode", "canRequestFingerprintGestures")) {
+            assertFalse(
+                "The service must not ask for ${forbidden}",
+                text.contains(forbidden),
+            )
+        }
+    }
+
+    @Test
+    fun thePhoneUseNeverWidensIntoAGeneralRemoteControl() {
+        val sources = PolicySourceLocator.phoneUseSources()
+        assertTrue("The sources of the phone use could not be found", sources.isNotEmpty())
+
+        for (file in sources) {
+            val text = file.readText()
+            for (forbidden in FORBIDDEN_PHONE_USE_APIS) {
+                assertFalse(
+                    "The phone use must not use ${forbidden}: ${file.name}",
+                    text.contains(forbidden),
+                )
+            }
+        }
+    }
+
+    @Test
+    fun theTrustedScreenOfThePhoneUseIsNotExportedAndTakesNothingFromTheIntent() {
+        val manifest = PolicySourceLocator.manifest()
+        assertTrue("The manifest of the app could not be found", manifest.isFile)
+
+        val text = manifest.readText()
+        val index = text.indexOf("PhoneUseControlActivity")
+        assertTrue("The screen of the phone use is not in the manifest", index >= 0)
+        val declaration = text.substring(
+            text.lastIndexOf("<activity", index),
+            text.indexOf(">", index),
+        )
+        assertTrue(
+            "The screen of the phone use must not be exported",
+            declaration.contains("android:exported=\"false\""),
+        )
+
+        val sources = PolicySourceLocator.phoneUseSources()
+        val activity = sources.firstOrNull { it.name == "PhoneUseControlActivity.kt" }
+        assertTrue("The screen of the phone use could not be found", activity != null)
+        val source = activity!!.readText()
+        assertFalse(
+            "The screen of the phone use must not read the intent",
+            source.contains("getIntent()") || source.contains("intent.get"),
+        )
+        assertFalse(
+            "The screen of the phone use must not read an extra of the intent",
+            source.contains("getStringExtra") ||
+                source.contains("getParcelableExtra") ||
+                source.contains("getSerializableExtra"),
+        )
+        assertFalse(
+            "The app must never turn the accessibility service on by itself",
+            source.contains("putString") || source.contains("Settings.Secure.put") ||
+                source.contains("setAccessibilityServiceEnabled"),
         )
     }
 
@@ -174,6 +257,26 @@ class PolicyBoundaryTest {
             "Runtime.getRuntime",
             "getSystemService(\"shell",
         )
+
+        /** The platform APIs the phone use must never use. */
+        val FORBIDDEN_PHONE_USE_APIS = listOf(
+            "dispatchGesture",
+            "performGlobalAction",
+            "takeScreenshot",
+            "MediaProjection",
+            "UiAutomation",
+            "ProcessBuilder",
+            "Runtime.getRuntime",
+            "ACTION_SET_TEXT",
+            "ACTION_PASTE",
+            "ACTION_CUT",
+            "GLOBAL_ACTION_BACK",
+            "GLOBAL_ACTION_HOME",
+            "GLOBAL_ACTION_NOTIFICATIONS",
+            "GLOBAL_ACTION_POWER_DIALOG",
+            "GLOBAL_ACTION_LOCK_SCREEN",
+            "AccessibilityService.GESTURE",
+        )
     }
 }
 
@@ -200,6 +303,23 @@ internal object PolicySourceLocator {
         val found = locate("src/main/AndroidManifest.xml")
             ?: locate("app/src/main/AndroidManifest.xml")
             ?: File("src/main/AndroidManifest.xml")
+        return found
+    }
+
+    /** The sources of the package of the phone use. */
+    fun phoneUseSources(): List<File> {
+        val directory = locate("src/main/kotlin/superagent/android/phoneuse")
+            ?: locate("app/src/main/kotlin/superagent/android/phoneuse")
+            ?: return emptyList()
+        return directory.listFiles()?.filter { it.isFile && it.name.endsWith(".kt") }?.sortedBy { it.name }
+            ?: emptyList()
+    }
+
+    /** The configuration of the accessibility service of the phone use. */
+    fun serviceConfiguration(): File {
+        val found = locate("src/main/res/xml/phone_use_accessibility_service.xml")
+            ?: locate("app/src/main/res/xml/phone_use_accessibility_service.xml")
+            ?: File("src/main/res/xml/phone_use_accessibility_service.xml")
         return found
     }
 

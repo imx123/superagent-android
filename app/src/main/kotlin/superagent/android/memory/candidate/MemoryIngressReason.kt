@@ -38,4 +38,18 @@ internal object MemoryIngressReason {
         "pending_human_confirm" -> "已提交，等待人工确认（还没有通过审核）"
         else -> "已提交（$status）"
     }
+
+    /**
+     * What was decided about one candidate, as the user of this device reads it.
+     *
+     * The text of a state this device never learned is "未知": a record of an older build, a
+     * record that was never asked about and an answer that was lost are all unknown, and unknown
+     * is never shown as approved.
+     */
+    fun describeReview(review: String): String = when (review) {
+        MemoryIngressReview.PENDING -> "等待审核（还没有通过审核）"
+        MemoryIngressReview.APPROVED -> "已通过审核"
+        MemoryIngressReview.REJECTED -> "未通过审核"
+        else -> "未知（本机还没有拿到控制端的审核结果）"
+    }
 }

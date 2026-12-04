@@ -13,6 +13,28 @@ internal sealed interface PhoneUseAction {
 
     /** A screenshot of the screen. */
     data object Screenshot : PhoneUseAction
+
+    /**
+     * A bounded structural read of the window of the target.
+     *
+     * The read is the metadata of the nodes of the window of the target: the class of a node,
+     * the resource it carries, whether it can be clicked or scrolled and where it lies. It
+     * never carries the text of a node and never carries the content of another window.
+     */
+    data object Observe : PhoneUseAction
+
+    /** A scroll of the content of the window of the target. */
+    data class ScrollWindow(val forward: Boolean) : PhoneUseAction
+
+    /**
+     * A click on one exact resource of the window of the target.
+     *
+     * The resource is named by the identity of the target itself, so a resource of another app
+     * can never be named. The resource still has to be one the user of this device allowed on
+     * the trusted screen: the gateway knows nothing of that allow, and the engine of the phone
+     * use checks it before anything is driven.
+     */
+    data class ClickResource(val resourceId: String) : PhoneUseAction
 }
 
 /**
@@ -54,6 +76,36 @@ internal enum class PhoneUseRefusal(val wire: String) {
 
     /** The coordinate is not inside the window of the target. */
     COORDINATE_OUTSIDE_WINDOW("coordinate-outside-window"),
+
+    /** The window of the target is not an ordinary window of an app. */
+    WINDOW_NOT_APPLICATION("window-not-application"),
+
+    /** The window of the target carries no identity of the platform, or it covers nothing. */
+    WINDOW_UNKNOWN("window-unknown"),
+
+    /** The named resource does not belong to the resolved identity of the target. */
+    RESOURCE_NOT_IN_TARGET("resource-not-in-target"),
+
+    /** The observation the request names is not known any more. */
+    OBSERVATION_UNKNOWN("observation-unknown"),
+
+    /** The observation the request names was taken too long ago. */
+    OBSERVATION_EXPIRED("observation-expired"),
+
+    /** The observation the request names belongs to another session. */
+    OBSERVATION_OTHER_SESSION("observation-other-session"),
+
+    /** The action is not one the phone use of this build drives. */
+    UNSUPPORTED_ACTION("unsupported-action"),
+
+    /** The identity of the target is not the identity the observation was taken against. */
+    TARGET_CHANGED("target-changed"),
+
+    /** The window of the target is not the window the observation was taken against. */
+    WINDOW_CHANGED("window-changed"),
+
+    /** The user of this device did not allow this exact resource on the trusted screen. */
+    NOT_APPROVED_BY_USER("not-approved-by-user"),
 }
 
 /**
@@ -155,7 +207,20 @@ internal data class PhoneUseWindowLayer(
     val isAccessibilityOverlay: Boolean,
     /** The place of the window in the order of the layers, where zero is the topmost. */
     val order: Int,
-)
+    /**
+     * The id the platform gave to the window, or [UNKNOWN_WINDOW_ID] when it is not known.
+     *
+     * The id is the handle of the window itself. An observation names the window it was taken
+     * from, so an action can be refused when the window that lies under the target now is not
+     * the window that was observed.
+     */
+    val windowId: Int = UNKNOWN_WINDOW_ID,
+) {
+    companion object {
+        /** The id of a window the platform did not name. */
+        const val UNKNOWN_WINDOW_ID = -1
+    }
+}
 
 /**
  * The windows of the screen.
@@ -181,28 +246,40 @@ internal interface PhoneUseScreenState {
 /**
  * The boundary of the phone use of this device.
  *
- * The phone use of this build is a decision, never an action. The gateway of this package
- * authorizes and inspects, and it drives nothing: it has no gesture, it has no global action,
- * it has no screen capture and it has no shell. The engine that would drive the screen is not
- * part of this build, and this build declares no accessibility service, so the layers of the
- * screen are unknown and every request of the phone use is refused.
+ * The policy of this package stays a decision. The gateway authorizes and inspects, and it
+ * drives nothing: it has no gesture, it has no global action, it has no screen capture and it
+ * has no shell. The narrow engine that reads a window and drives one action lives in the package
+ * of the phone use, it is bound to the accessibility service the user enabled by hand, and it
+ * never decides anything: every request passes this gateway before and after the action.
  *
  * The boundary is a property of the build and not a promise: it is checked by the checks of
  * the policy, which read the sources of this package and the manifest of the app.
  */
 internal object PhoneUseBoundary {
 
-    /** True when this build drives the screen of the device. It is false in this build. */
-    const val DRIVES_THE_SCREEN = false
+    /**
+     * True when this build drives the screen of the device.
+     *
+     * It is true, and it is narrow: the engine scrolls the window of the target or clicks one
+     * resource of the target that the user of this device allowed on the trusted screen. It
+     * has no gesture, no text input, no global action and no shell.
+     */
+    const val DRIVES_THE_SCREEN = true
 
     /** True when this build captures the screen of the device. It is false in this build. */
     const val CAPTURES_THE_SCREEN = false
 
-    /** True when this build declares an accessibility service. It is false in this build. */
-    const val DECLARES_AN_ACCESSIBILITY_SERVICE = false
+    /** True when this build declares an accessibility service. It is true in this build. */
+    const val DECLARES_AN_ACCESSIBILITY_SERVICE = true
 
-    /** True when this build exposes a tool of the phone use to a model. It is false in this build. */
-    const val EXPOSES_A_PHONE_USE_TOOL = false
+    /**
+     * True when this build exposes a tool of the phone use to a model.
+     *
+     * It is true, and the tool is only ever installed for a role profile that names it, for a
+     * canonical session whose tool scope the policy store allows, and while the accessibility
+     * service the user enabled by hand is really bound.
+     */
+    const val EXPOSES_A_PHONE_USE_TOOL = true
 }
 
 /**
@@ -292,11 +369,16 @@ internal class PhoneUsePolicyGateway(
         if (targetIndex < 0) {
             return refuse(PhoneUseRefusal.TARGET_NOT_FOREGROUND, "The target is not on the screen")
         }
+        // An action has to land on the topmost real window of the screen, so nothing at all may
+        // lie over the target: not another app, not an overlay and not the keyboard of the user.
+        // A read of the structure of the target stays allowed under the keyboard of the user,
+        // because the keyboard is not read and the target is still the app below it.
+        val acts = action is PhoneUseAction.ScrollWindow || action is PhoneUseAction.ClickResource
         // Every window above the target has to be the keyboard of the user. Another window
         // above the target would take the tap and would be seen on a screenshot.
         for (index in 0 until targetIndex) {
             val above = layers[index]
-            if (above.isAccessibilityOverlay || above.type != PhoneUseWindowType.INPUT_METHOD) {
+            if (above.isAccessibilityOverlay || above.type != PhoneUseWindowType.INPUT_METHOD || acts) {
                 return refuse(PhoneUseRefusal.OVERLAY_PRESENT, "Another window lies over the target")
             }
         }
@@ -306,6 +388,26 @@ internal class PhoneUsePolicyGateway(
             return refuse(PhoneUseRefusal.TARGET_NOT_FOREGROUND, "The target is not the window in front of the user")
         }
         val target = layers[targetIndex]
+        if (action is PhoneUseAction.Observe || acts) {
+            // A window of a kind this build does not know is a window nothing may be read from
+            // and nothing may be driven in.
+            if (target.type != PhoneUseWindowType.APPLICATION) {
+                return refuse(PhoneUseRefusal.WINDOW_NOT_APPLICATION, "The window of the target is not a window of an app")
+            }
+            if (target.windowId == PhoneUseWindowLayer.UNKNOWN_WINDOW_ID || target.bounds.isEmpty) {
+                return refuse(PhoneUseRefusal.WINDOW_UNKNOWN, "The window of the target is not known")
+            }
+        }
+        if (action is PhoneUseAction.ClickResource) {
+            // The resource has to be a resource of the app the platform resolved. A resource of
+            // another package can never be named, whatever the request says.
+            val resource = action.resourceId.trim()
+            if (resource.isEmpty() || resource.length > MAX_RESOURCE_ID_LENGTH ||
+                !resource.startsWith(identity.packageName + RESOURCE_ID_SEPARATOR)
+            ) {
+                return refuse(PhoneUseRefusal.RESOURCE_NOT_IN_TARGET, "The resource does not belong to the target")
+            }
+        }
         if (action is PhoneUseAction.Coordinate) {
             if (target.bounds.isEmpty || !target.bounds.contains(action.x, action.y)) {
                 return refuse(
@@ -374,6 +476,12 @@ internal class PhoneUsePolicyGateway(
         PhoneUseDecision(allowed = false, refusal = refusal, reason = reason, identity = null)
 
     companion object {
+        /** The largest accepted length of the name of a resource of the target. */
+        const val MAX_RESOURCE_ID_LENGTH = 256
+
+        /** The separator the platform puts between the package and the id of a resource. */
+        const val RESOURCE_ID_SEPARATOR = ":id/"
+
         /**
          * The packages that are never a target of the phone use.
          *

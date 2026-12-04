@@ -101,30 +101,20 @@ internal object PolicyManagement {
 internal object PolicySessionDirectory {
 
     private val lock = Any()
-    private val sessions = LinkedHashMap<PolicySessionKey, String>()
+    private val sessions = LinkedHashMap<String, LinkedHashMap<PolicySessionKey, String>>()
 
     /** Adds one session to the directory, or replaces its label. */
-    fun register(session: PolicySessionKey, label: String) {
+    fun register(scope: PolicyAppScope, session: PolicySessionKey, label: String) {
         synchronized(lock) {
-            sessions[session] = label.take(PolicySessionKey.MAX_SESSION_ID_LENGTH)
+            sessions.getOrPut(scope.digest) { LinkedHashMap() }[session] =
+                label.take(PolicySessionKey.MAX_SESSION_ID_LENGTH)
         }
     }
 
-    /** Removes one session from the directory. */
-    fun unregister(session: PolicySessionKey) {
-        synchronized(lock) {
-            sessions.remove(session)
-        }
+    /** The sessions seen in this deployment and node, in the order they were added. */
+    fun sessions(scope: PolicyAppScope): List<PolicySessionDescriptor> = synchronized(lock) {
+        sessions[scope.digest].orEmpty().map { (session, label) -> PolicySessionDescriptor(session, label) }
     }
-
-    /** The sessions of the directory, in the order they were added. */
-    fun sessions(): List<PolicySessionDescriptor> = synchronized(lock) {
-        sessions.map { (session, label) -> PolicySessionDescriptor(session, label) }
-    }
-
-    /** The sessions of the directory of one namespace. */
-    fun sessions(namespace: PolicySessionNamespace): List<PolicySessionDescriptor> =
-        sessions().filter { it.session.namespace == namespace }
 }
 
 /** One session of the directory of the sessions. */

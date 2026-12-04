@@ -1,0 +1,3 @@
+<resources>
+    <string name="phone_use_accessibility_description">为指定的 Superagent 会话读取已允许应用的界面结构。点击需要本人确认。可在系统设置中关闭。</string>
+</resources>

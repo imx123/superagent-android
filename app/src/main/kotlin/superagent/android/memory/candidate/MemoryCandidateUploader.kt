@@ -19,11 +19,17 @@ import java.util.concurrent.atomic.AtomicBoolean
  * text, so the person of this device has to confirm it again under a new intent. A candidate
  * that could not be sent stays in the queue and is tried again later, with a wait that grows
  * and is bounded, so a control plane that refuses never spins the network.
+ *
+ * **The uploader also asks what was decided about the candidates the control plane took.** It
+ * asks the review door, it writes down the state the control plane named and nothing else, and
+ * an answer that carries no review leaves the record as it was: this device never turns a receipt
+ * into an approval.
  */
 internal class MemoryCandidateUploader(
     private val queue: MemoryCandidateQueue,
     private val transport: MemoryCandidateTransport,
     private val backoffMillis: Long = BACKOFF_MILLIS,
+    private val reviewPollMillis: Long = REVIEW_POLL_MILLIS,
     private val onState: (MemoryQueueState) -> Unit = {},
 ) {
 
@@ -38,6 +44,9 @@ internal class MemoryCandidateUploader(
 
     /** The candidates that could not be sent, with their tries and the moment of the next try. */
     private val attempts = LinkedHashMap<String, CandidateAttempt>()
+
+    /** The intents whose review was asked about, with their tries and the moment of the next question. */
+    private val reviewAttempts = LinkedHashMap<String, CandidateAttempt>()
 
     /** The signal that wakes the uploader, so a candidate is sent without waiting for the round. */
     private val wake = Object()
@@ -64,6 +73,7 @@ internal class MemoryCandidateUploader(
         thread?.join(SHUTDOWN_JOIN_MILLIS)
         thread = null
         synchronized(attempts) { attempts.clear() }
+        synchronized(reviewAttempts) { reviewAttempts.clear() }
     }
 
     /** Wakes the uploader, so a candidate that was just written is sent right away. */
@@ -98,7 +108,51 @@ internal class MemoryCandidateUploader(
             }
             handle(entry, answer)
         }
+        refreshReviews()
         publish()
+    }
+
+    /**
+     * Asks the control plane what was decided about the candidates it took.
+     *
+     * **A receipt is not a review.** The uploader asks the review door about the intents whose
+     * review may still change, and it writes down the state the control plane named and nothing
+     * else. An answer that carries no review — a door that does not know the question, a lost
+     * answer, a refusal of the credential — leaves the record as it was, so the screen keeps
+     * saying that this device does not know instead of guessing from the receipt.
+     *
+     * The questions are throttled per intent, so a control plane that is asked about a candidate
+     * that still waits is not asked about it in every round.
+     */
+    private fun refreshReviews() {
+        val waiting = try {
+            queue.awaitingReview(REVIEW_LIMIT)
+        } catch (failure: Exception) {
+            // The queue could not be read. Nothing is lost.
+            return
+        }
+        for (record in waiting) {
+            if (stopping.get()) return
+            if (!reviewIsDue(record.intentId)) continue
+            val answer = try {
+                transport.review(record.intentId, record.installationId)
+            } catch (failure: Exception) {
+                MemoryIngressAnswer(MemoryIngressOutcome.RETRYABLE)
+            }
+            val review = answer.review
+            if (answer.outcome == MemoryIngressOutcome.ACCEPTED && review.isNotEmpty()) {
+                val written = try {
+                    queue.markReview(record.intentId, review)
+                } catch (failure: Exception) {
+                    false
+                }
+                if (written) {
+                    forgetReview(record.intentId)
+                    continue
+                }
+            }
+            rememberReview(record.intentId)
+        }
     }
 
     /**
@@ -228,6 +282,29 @@ internal class MemoryCandidateUploader(
         attempts.remove(intentId)
     }
 
+    /** True when the review of the intent may be asked about now. */
+    private fun reviewIsDue(intentId: String): Boolean = synchronized(reviewAttempts) {
+        val attempt = reviewAttempts[intentId] ?: return true
+        if (attempt.tries >= MAX_REVIEW_TRIES) return false
+        attempt.nextTryAt <= System.currentTimeMillis()
+    }
+
+    /** Remembers that the review of the intent could not be learned, so the next question waits. */
+    private fun rememberReview(intentId: String) = synchronized(reviewAttempts) {
+        val tries = (reviewAttempts[intentId]?.tries ?: 0) + 1
+        val delay = reviewPollMillis shl minOf(tries - 1, BACKOFF_SHIFT_LIMIT)
+        reviewAttempts[intentId] = CandidateAttempt(tries, System.currentTimeMillis() + delay)
+        while (reviewAttempts.size > MAX_TRACKED_ATTEMPTS) {
+            val oldest = reviewAttempts.keys.firstOrNull() ?: break
+            reviewAttempts.remove(oldest)
+        }
+    }
+
+    /** Forgets the question about the review, because the control plane answered it. */
+    private fun forgetReview(intentId: String) = synchronized(reviewAttempts) {
+        reviewAttempts.remove(intentId)
+    }
+
     /** The loop of the uploader. */
     private fun loop() {
         while (running.get()) {
@@ -274,6 +351,21 @@ internal class MemoryCandidateUploader(
 
         /** The largest number of candidates whose tries are remembered. */
         const val MAX_TRACKED_ATTEMPTS = 128
+
+        /** The number of settled candidates whose review is asked about in one round. */
+        const val REVIEW_LIMIT = 8
+
+        /** The time the uploader waits between two questions about the review of one intent. */
+        const val REVIEW_POLL_MILLIS = 60_000L
+
+        /**
+         * The most times the uploader asks about the review of one intent in one process.
+         *
+         * A control plane that never answers must not be asked for ever: after this many tries the
+         * uploader leaves the record alone, and the screen keeps saying that this device does not
+         * know what was decided.
+         */
+        const val MAX_REVIEW_TRIES = 6
 
         private const val SHUTDOWN_JOIN_MILLIS = 500L
     }

@@ -142,10 +142,22 @@ internal class PolicyStore(
     private val log: PolicyChangeLog,
     private val canonical: CanonicalPolicyProvider = CanonicalPolicyProvider.denyAll(),
     private val configuration: PolicyScopeConfiguration = PolicyScopeConfiguration(),
+    /** The clock the store reads the moment of a decision from. A reader of the store reads it from here. */
+    val clock: PolicyClock = PolicyClock.system(),
+    /**
+     * The terms the control plane set for the capabilities of the sessions of this scope.
+     *
+     * A limit is read last and can only take away: it turns an allow into a deny from the instant it names. It never
+     * opens anything, so a term that is longer, or a limit that is taken away again, cannot override a stricter local
+     * term, a local deny or the role, the Mandate and the ticket of the work.
+     */
+    private val limits: PolicyTermLimits = PolicyTermLimits.none(),
+    /** The file the limits are written to, when this store writes limits at all. */
+    private val limitLog: FilePolicyTermLimitLog? = null,
 ) : PolicyGate {
 
-    /** The lock of the store. */
-    private val lock = Any()
+    /** Parallel writers on the same scope share its revision order. */
+    private val lock = SCOPE_LOCKS[(scope.digest.hashCode() ushr 1) % SCOPE_LOCKS.size]
 
     /**
      * The decision for one capability of one session.
@@ -164,7 +176,75 @@ internal class PolicyStore(
         } catch (failure: Exception) {
             return PolicyDecision.denied(PolicyReason.STORE_UNREADABLE, PolicySource.DEFAULT)
         }
-        return PolicyEvaluation.decide(session, capability, subject, changes, canonical, configuration)
+        return underTermLimit(
+            session,
+            capability,
+            PolicyEvaluation.decide(session, capability, subject, changes, canonical, configuration, clock),
+        )
+    }
+
+    /**
+     * The decision of the local rules, read under the term the control plane set.
+     *
+     * The limit is applied to what the local rules answered and to nothing else: a decision that is already a deny stays
+     * the deny it is, and an allow is denied from the instant the limit names — at the latest at the next call, because
+     * the limit is read on every decision and the clock is the clock of the store.
+     */
+    private fun underTermLimit(
+        session: PolicySessionKey,
+        capability: PolicyCapability,
+        decision: PolicyDecision,
+    ): PolicyDecision {
+        if (!decision.allowed) return decision
+        return when (val limit = limits.limitOf(session, capability)) {
+            PolicyTermLimit.Absent -> decision
+            // A limit that cannot be read is never read as a limit that is not there.
+            PolicyTermLimit.Unknown ->
+                decision.copy(allowed = false, reason = PolicyReason.STORE_UNREADABLE, source = PolicySource.DEFAULT)
+            is PolicyTermLimit.Until -> {
+                val at = PolicyExpiry.millisOf(limit.expiresAt)
+                if (at == null || clock.nowMillis() >= at) {
+                    decision.copy(allowed = false, reason = PolicyReason.EXPIRED, source = PolicySource.CANONICAL_POLICY)
+                } else {
+                    decision
+                }
+            }
+        }
+    }
+
+    /**
+     * The term the control plane set for one capability of one session, or null when it set none.
+     *
+     * A read for the screen: it says what the limit is, and it never lifts or shortens anything.
+     */
+    fun inboundTermLimit(session: PolicySessionKey, capability: PolicyCapability): String? =
+        when (val limit = limits.limitOf(session, capability)) {
+            PolicyTermLimit.Absent -> null
+            PolicyTermLimit.Unknown -> null
+            is PolicyTermLimit.Until -> limit.expiresAt
+        }
+
+    /**
+     * Writes the term the control plane set for one capability of one session.
+     *
+     * The limit is written before it is answered, so a process that dies right after the answer does not bring a term
+     * that ran out back to life. It is about a session of the control plane and nothing else, it restricts only what
+     * this device already allows, and a limit that is later, the same or taken away changes nothing a call could feel —
+     * which is exactly why the answer says whether the limit became stricter.
+     */
+    fun limitExpiryByControlPlane(
+        session: PolicySessionKey,
+        capability: PolicyCapability,
+        expiresAt: String?,
+    ): PolicyTermLimitOutcome {
+        if (session.namespace != PolicySessionNamespace.CANONICAL) {
+            return PolicyTermLimitOutcome.Refused(PolicyTermLimitRefusal.NOT_A_CANONICAL_SESSION)
+        }
+        val writer = limitLog
+            ?: return PolicyTermLimitOutcome.Refused(PolicyTermLimitRefusal.STORE_UNWRITABLE)
+        return synchronized(lock) {
+            writer.put(session, capability, expiresAt, PolicyExpiry.format(clock.nowMillis()))
+        }
     }
 
     /**
@@ -200,13 +280,20 @@ internal class PolicyStore(
                 entries += PolicyEntry(
                     capability = capability,
                     subject = subject,
-                    decision = PolicyEvaluation.decide(
-                        session = session,
-                        capability = capability,
-                        subject = subject,
-                        changes = changes,
-                        canonical = canonical,
-                        configuration = configuration,
+                    // The snapshot shows what a call of the session would really get, so the term the control plane
+                    // set is read here exactly as it is read in a decision.
+                    decision = underTermLimit(
+                        session,
+                        capability,
+                        PolicyEvaluation.decide(
+                            session = session,
+                            capability = capability,
+                            subject = subject,
+                            changes = changes,
+                            canonical = canonical,
+                            configuration = configuration,
+                            clock = clock,
+                        ),
                     ),
                     change = deciding,
                 )
@@ -314,7 +401,18 @@ internal class PolicyStore(
             if (request.subject != null && request.subject.isBlank()) {
                 return PolicyWriteResult.Refused(PolicyWriteRefusal.SUBJECT_REFUSED)
             }
-            return synchronized(lock) {
+            val expiresAt = request.expiresAt
+            if (expiresAt != null) {
+                // A revoke that ran out would open again on its own, so a deny never carries a
+                // term. A value that is not an instant is not a term at all.
+                if (request.effect != PolicyEffect.ALLOW) {
+                    return PolicyWriteResult.Refused(PolicyWriteRefusal.EXPIRY_ON_DENY_REFUSED)
+                }
+                if (!PolicyExpiry.isInstant(expiresAt)) {
+                    return PolicyWriteResult.Refused(PolicyWriteRefusal.EXPIRY_REFUSED)
+                }
+            }
+            val result = synchronized(lock) {
                 val changes = try {
                     readChanges()
                 } catch (failure: Exception) {
@@ -332,10 +430,14 @@ internal class PolicyStore(
                 }
                 PolicyWriteResult.Recorded(change)
             }
+            if (result is PolicyWriteResult.Recorded) PolicyRestrictionEvents.publish(result.change)
+            return result
         }
     }
 
     companion object {
+        private val SCOPE_LOCKS = Array(32) { Any() }
+
         /** The number of hex characters of the digest of a scope. */
         const val SCOPE_DIGEST_LENGTH = 64
 
@@ -355,9 +457,22 @@ internal class PolicyStore(
          * share a file. The directory lives outside of the backup, so a policy of this device
          * never travels to another one.
          */
-        fun open(context: Context, scope: PolicyAppScope): PolicyStore {
+        fun open(
+            context: Context,
+            scope: PolicyAppScope,
+            canonical: CanonicalPolicyProvider = CanonicalPolicyProvider.denyAll(),
+            configuration: PolicyScopeConfiguration = PolicyScopeConfiguration(),
+        ): PolicyStore {
             val directory = File(context.noBackupFilesDir, DIRECTORY_NAME).resolve(scope.digest)
-            return PolicyStore(scope, FilePolicyChangeLog(File(directory, CHANGES_FILE_NAME)))
+            val limits = FilePolicyTermLimitLog(File(directory, FilePolicyTermLimitLog.FILE_NAME))
+            return PolicyStore(
+                scope = scope,
+                log = FilePolicyChangeLog(File(directory, CHANGES_FILE_NAME)),
+                canonical = canonical,
+                configuration = configuration,
+                limits = limits,
+                limitLog = limits,
+            )
         }
 
         /** Opens a store that lives in the memory of the process. */
@@ -365,6 +480,7 @@ internal class PolicyStore(
             scope: PolicyAppScope,
             canonical: CanonicalPolicyProvider = CanonicalPolicyProvider.denyAll(),
             configuration: PolicyScopeConfiguration = PolicyScopeConfiguration(),
-        ): PolicyStore = PolicyStore(scope, MemoryPolicyChangeLog(), canonical, configuration)
+            clock: PolicyClock = PolicyClock.system(),
+        ): PolicyStore = PolicyStore(scope, MemoryPolicyChangeLog(), canonical, configuration, clock)
     }
 }

@@ -169,11 +169,114 @@ class MemoryCandidateUploaderTest {
         assertEquals(0, last.pending)
     }
 
+    @Test
+    fun aTakenCandidateIsNotApprovedUntilTheControlPlaneSaysSo() {
+        val queue = MemoryCandidateQueue(folder.newFolder("queue"))
+        queue.enqueue(statement())
+        transport.submitAnswer = MemoryIngressAnswer(MemoryIngressOutcome.ACCEPTED, status = "queued")
+
+        uploader(queue).runRound()
+
+        // The control plane took the candidate. That is a receipt and not a review: this device
+        // does not know what was decided about it yet.
+        val taken = queue.summary()
+        assertEquals(1, taken.submitted)
+        assertEquals(0, taken.reviewApproved)
+        assertEquals(1, taken.reviewUnknown)
+
+        // The review door answers that it still waits.
+        transport.reviewAnswer = MemoryIngressAnswer(MemoryIngressOutcome.ACCEPTED, review = MemoryIngressReview.PENDING)
+        uploader(queue).runRound()
+
+        assertEquals(listOf("mem-one" to "install-one"), transport.reviews.take(1))
+        assertEquals(1, queue.summary().reviewPending)
+        assertEquals(0, queue.summary().reviewApproved)
+
+        // A person decides for it, and only then does this device learn that it was approved.
+        transport.reviewAnswer = MemoryIngressAnswer(MemoryIngressOutcome.ACCEPTED, review = MemoryIngressReview.APPROVED)
+        uploader(queue).runRound()
+
+        val approved = queue.summary()
+        assertEquals(1, approved.reviewApproved)
+        assertEquals(0, approved.reviewPending)
+        assertEquals(0, approved.reviewUnknown)
+
+        // A decision is final, so the uploader does not ask about it again.
+        val asked = transport.reviews.size
+        uploader(queue).runRound()
+        assertEquals(asked, transport.reviews.size)
+    }
+
+    @Test
+    fun aRejectionIsShownAsARejectionAndNeverAsAnApproval() {
+        val queue = MemoryCandidateQueue(folder.newFolder("queue"))
+        queue.enqueue(statement())
+        transport.submitAnswer = MemoryIngressAnswer(MemoryIngressOutcome.ACCEPTED, status = "queued")
+        uploader(queue).runRound()
+        transport.reviewAnswer = MemoryIngressAnswer(MemoryIngressOutcome.ACCEPTED, review = MemoryIngressReview.REJECTED)
+
+        uploader(queue).runRound()
+
+        val state = queue.summary()
+        assertEquals(1, state.reviewRejected)
+        assertEquals(0, state.reviewApproved)
+    }
+
+    @Test
+    fun anAnswerThatCarriesNoReviewLeavesTheRecordUnknown() {
+        val queue = MemoryCandidateQueue(folder.newFolder("queue"))
+        queue.enqueue(statement())
+        transport.submitAnswer = MemoryIngressAnswer(MemoryIngressOutcome.ACCEPTED, status = "queued")
+        uploader(queue).runRound()
+
+        // The answer was lost, the credential was refused and the door does not know the question:
+        // none of them is an answer about the review.
+        for (answer in listOf(
+            MemoryIngressAnswer(MemoryIngressOutcome.RETRYABLE),
+            MemoryIngressAnswer(MemoryIngressOutcome.CREDENTIAL_REFUSED),
+            MemoryIngressAnswer(MemoryIngressOutcome.NOT_FOUND),
+            MemoryIngressAnswer(MemoryIngressOutcome.ACCEPTED, status = "queued"),
+        )) {
+            transport.reviewAnswer = answer
+            uploader(queue).runRound()
+            val state = queue.summary()
+            assertEquals(0, state.reviewApproved)
+            assertEquals(0, state.reviewRejected)
+            assertEquals(1, state.reviewUnknown)
+        }
+    }
+
+    @Test
+    fun aStateThatIsNotOneOfTheListIsNeverWrittenDown() {
+        val queue = MemoryCandidateQueue(folder.newFolder("queue"))
+        queue.enqueue(statement())
+        transport.submitAnswer = MemoryIngressAnswer(MemoryIngressOutcome.ACCEPTED, status = "queued")
+        uploader(queue).runRound()
+
+        transport.reviewAnswer = MemoryIngressAnswer(MemoryIngressOutcome.ACCEPTED, review = "probably-fine")
+        uploader(queue).runRound()
+
+        assertEquals(1, queue.summary().reviewUnknown)
+        assertEquals("", queue.settled().single().review)
+    }
+
+    @Test
+    fun theReviewOfACandidateThatWasRefusedForGoodIsNotAsked() {
+        val queue = MemoryCandidateQueue(folder.newFolder("queue"))
+        queue.enqueue(statement())
+        transport.submitAnswer = MemoryIngressAnswer(MemoryIngressOutcome.NEEDS_CONFIRMATION, code = "key_revoked")
+
+        uploader(queue).runRound()
+
+        assertEquals(1, queue.summary().needsConfirmation)
+        assertTrue(transport.reviews.isEmpty())
+    }
+
     // ---------------------------------------------------------------- helpers
 
     /** The uploader of the queue, without a wait between two tries. */
     private fun uploader(queue: MemoryCandidateQueue): MemoryCandidateUploader =
-        MemoryCandidateUploader(queue, transport, backoffMillis = 0)
+        MemoryCandidateUploader(queue, transport, backoffMillis = 0, reviewPollMillis = 0)
 
     /** One statement of the person of this device. */
     private fun statement(): MemoryCandidateEntry = MemoryCandidateEntry(
@@ -214,11 +317,17 @@ class MemoryCandidateUploaderTest {
         /** The intents the uploader asked about. */
         val receipts = ArrayList<String>()
 
+        /** The intents the uploader asked about the review of, with the installation it named. */
+        val reviews = ArrayList<Pair<String, String>>()
+
         /** The answer of the next send. */
         var submitAnswer = MemoryIngressAnswer(MemoryIngressOutcome.RETRYABLE)
 
         /** The answer of the next question about an intent. */
         var receiptAnswer = MemoryIngressAnswer(MemoryIngressOutcome.NOT_FOUND)
+
+        /** The answer of the next question about the review of an intent. */
+        var reviewAnswer = MemoryIngressAnswer(MemoryIngressOutcome.RETRYABLE)
 
         override fun submit(body: String): MemoryIngressAnswer {
             submits += body
@@ -228,6 +337,11 @@ class MemoryCandidateUploaderTest {
         override fun receipt(intentId: String): MemoryIngressAnswer {
             receipts += intentId
             return receiptAnswer
+        }
+
+        override fun review(intentId: String, installationId: String): MemoryIngressAnswer {
+            reviews += intentId to installationId
+            return reviewAnswer
         }
     }
 }

@@ -15,6 +15,8 @@ import android.os.IBinder
 import android.os.Looper
 import superagent.android.memory.downlink.ApprovedMemorySync
 import superagent.android.memory.downlink.ApprovedMemorySyncHost
+import superagent.android.phoneuse.PhoneUseHost
+import superagent.android.phoneuse.PhoneUseTool
 import java.io.File
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicLong
@@ -26,10 +28,17 @@ import superagent.android.permission.PermissionSyncStore
 import superagent.android.permission.PolicyStoreSyncBridge
 import superagent.android.memory.candidate.MemoryCandidateBridge
 import superagent.android.memory.candidate.MemoryCandidateStatus
+import superagent.android.local.intent.WorkIntentBridge
+import superagent.android.local.intent.WorkIntentStatus
+import superagent.android.policy.CanonicalPolicyProvider
 import superagent.android.policy.PolicyAppScope
+import superagent.android.policy.PolicyDecision
+import superagent.android.policy.PolicyScopeConfiguration
+import superagent.android.policy.PolicySource
 import superagent.android.policy.PolicyCapability
 import superagent.android.policy.PolicyGate
 import superagent.android.policy.PolicyReason
+import superagent.android.policy.PolicyRestrictionEvents
 import superagent.android.policy.PolicySessionDirectory
 import superagent.android.policy.PolicySessionKey
 import superagent.android.policy.PolicyStore
@@ -93,6 +102,7 @@ class NodeConnectionService : Service() {
      * configuration never leaves a sync of the old configuration behind.
      */
     private var permissionSync: PermissionSyncClient? = null
+    private var permissionRestrictions: AutoCloseable? = null
     private var approvedMemorySync: ApprovedMemorySync? = null
     private var connectedSinceStart = false
 
@@ -105,6 +115,20 @@ class NodeConnectionService : Service() {
      * leaves a queue of the old configuration behind.
      */
     private var memoryCandidates: MemoryCandidateBridge? = null
+
+    /**
+     * The queue of the intents the person of this device asked to hand to the control plane.
+     *
+     * It is a client of its own, exactly like the queue of the memory candidates: it lives next
+     * to the node and not inside it, it runs on a thread of its own and it never takes the node
+     * down. It is released with the client of the node, so a node that is stopped or a node that
+     * runs with another configuration never leaves a queue of the old configuration behind.
+     *
+     * **It signs nothing and it decides nothing.** It sends what the person already confirmed on
+     * the trusted screen, under the very same UUID, and it shows what the control plane really
+     * answered.
+     */
+    private var workIntents: WorkIntentBridge? = null
 
     /** True while the service is in the foreground. */
     private var foreground = false
@@ -228,6 +252,7 @@ class NodeConnectionService : Service() {
             modelStore.createClient(provider, model)
         }
         worker.attachReports(workerReporting(config))
+        installPhoneUse(config)
         val created = OutboundNodeClient(worker, receiptOutbox(config), runtimeBootId = UUID.randomUUID().toString()) { text ->
             onClientStatus(mine, text)
         }
@@ -248,6 +273,10 @@ class NodeConnectionService : Service() {
         // the node and it is stopped with the node, so the candidates of the person of this
         // device are sent by the lifecycle of the node and by no other one.
         startMemoryCandidates(config)
+        // The queue of the intents the person asked to hand to the control plane belongs to the node as well: it is
+        // started with the node and it is stopped with the node, so the words of the person are sent by the lifecycle
+        // of the node and by no other one.
+        startWorkIntents(config)
         val approved = runCatching { ApprovedMemorySync.open(applicationContext, config) }.getOrNull()
         if (approved != null) {
             approvedMemorySync = approved
@@ -291,6 +320,39 @@ class NodeConnectionService : Service() {
     }
 
     /**
+     * Starts the queue of the intents the person asked to hand to the control plane.
+     *
+     * The queue uses the configuration of the node, so it reaches the same deployment with the
+     * same credential and the same transport security, and it never crosses to another origin. A
+     * queue that cannot be created is not fatal: the node still runs and the intents wait in the
+     * directory of the app until a later start.
+     */
+    private fun startWorkIntents(config: NodeConnectionConfig) {
+        stopWorkIntents()
+        val bridge = runCatching {
+            WorkIntentBridge.open(applicationContext, config) { state ->
+                WorkIntentStatus.publish(state)
+            }
+        }.getOrNull() ?: return
+        workIntents = bridge
+        bridge.start()
+        // The state of the queue is shown even when nothing was ever sent.
+        WorkIntentStatus.publish(bridge.state())
+    }
+
+    /** Releases the queue of the intents, so no round of it runs any more. */
+    private fun stopWorkIntents() {
+        val current = workIntents
+        workIntents = null
+        if (current == null) return
+        try {
+            current.stop()
+        } catch (failure: Exception) {
+            // The queue already ended its round.
+        }
+    }
+
+    /**
      * Starts the client of the permission sync of this node.
      *
      * The sync uses the configuration of the node, so it reaches the same deployment with the
@@ -307,15 +369,23 @@ class NodeConnectionService : Service() {
         val scope = PolicyAppScope.account(origin, config.nodeId)
         val policy = runCatching { PolicyStore.open(applicationContext, scope) }.getOrNull()
             ?.let { PolicyStoreSyncBridge(it) } ?: return
+        val workerBridge = worker?.let(::AndroidWorkerPermissionSyncBridge)
         val client = PermissionSyncClient(
             config = config,
             store = store,
             transport = OkHttpPermissionSyncTransport(config),
             policy = policy,
-            worker = worker?.let { AndroidWorkerPermissionSyncBridge(it) },
+            worker = workerBridge,
             partition = PermissionSyncStore.partition(origin, config.nodeId),
         )
         permissionSync = client
+        if (workerBridge != null) {
+            permissionRestrictions = PolicyRestrictionEvents.observe(scope) { sessionId ->
+                mainHandler.post {
+                    if (permissionSync === client && workerBridge.owns(sessionId)) workerBridge.interrupt(sessionId)
+                }
+            }
+        }
         if (!client.start()) {
             mainHandler.postDelayed({
                 if (permissionSync === client) client.start()
@@ -325,6 +395,8 @@ class NodeConnectionService : Service() {
 
     /** Releases the client of the permission sync, so no round of it runs any more. */
     private fun stopPermissionSync() {
+        permissionRestrictions?.close()
+        permissionRestrictions = null
         val current = permissionSync
         permissionSync = null
         if (current == null) return
@@ -335,13 +407,40 @@ class NodeConnectionService : Service() {
         }
     }
 
+    /**
+     * Installs the read only gate of the controlled phone use of this node.
+     *
+     * The store is the store of the account scope of this node, so the policy that decides the
+     * phone use of a canonical session is the policy of the very account and node the session
+     * belongs to. Installing the gate grants nothing: a session still needs an explicit allow of
+     * the tool scope and of the identity of every target, and the accessibility service still has
+     * to be turned on by the user of this device by hand.
+     *
+     * A store that cannot be opened installs nothing, so the tools of the phone use are not even
+     * offered to a role that names them.
+     */
+    private fun installPhoneUse(config: NodeConnectionConfig) {
+        val scope = PolicyAppScope.account(PolicyAppScope.originOf(config.endpoint), config.nodeId)
+        val workerToolBoundary = CanonicalPolicyProvider { _, capability, subject ->
+            val available = capability == PolicyCapability.SESSION ||
+                (capability == PolicyCapability.TOOL && subject in PhoneUseTool.QUALIFIED_TOOLS)
+            if (available) PolicyDecision.allowed(PolicyReason.CANONICAL_POLICY, PolicySource.CANONICAL_POLICY)
+            else PolicyDecision.denied(PolicyReason.DENY_BY_DEFAULT, PolicySource.DEFAULT)
+        }
+        val store = runCatching {
+            PolicyStore.open(applicationContext, scope, workerToolBoundary,
+                PolicyScopeConfiguration(localGrantConfersCanonicalAuthority = true))
+        }.getOrNull() ?: return
+        PhoneUseHost.install(applicationContext, store, packageName)
+    }
+
     private fun workerReporting(config: NodeConnectionConfig): AndroidWorkerReportIntegration {
         val scope = PolicyAppScope.account(PolicyAppScope.originOf(config.endpoint), config.nodeId)
         val gate: PolicyGate? = runCatching { PolicyStore.open(applicationContext, scope) }.getOrNull()
         fun permits(session: String, capability: PolicyCapability, subject: String? = null): Boolean {
             val decision = gate?.decide(PolicySessionKey.canonical(session), capability, subject) ?: return false
             // Remote authority is checked by its role profile in AndroidWorkerRuntime.
-            return decision.reason != PolicyReason.LOCAL_REVOKE && decision.reason != PolicyReason.STORE_UNREADABLE
+            return decision.reason !in setOf(PolicyReason.LOCAL_REVOKE, PolicyReason.EXPIRED, PolicyReason.STORE_UNREADABLE)
         }
         val reports = runCatching {
             AndroidWorkerReportOutbox(AndroidWorkerReportScope.directoryOf(noBackupFilesDir, config))
@@ -351,7 +450,7 @@ class NodeConnectionService : Service() {
             nodeId = config.nodeId,
             isAuthorized = { permits(it, PolicyCapability.TOOL, AndroidWorkerReportTool.QUALIFIED_NAME) },
             isSessionAllowed = { permits(it, PolicyCapability.SESSION) },
-            onSessionCreated = { PolicySessionDirectory.register(PolicySessionKey.canonical(it), it) },
+            onSessionCreated = { PolicySessionDirectory.register(scope, PolicySessionKey.canonical(it), it) },
         )
     }
 
@@ -413,6 +512,7 @@ class NodeConnectionService : Service() {
             if (text == NodeStatusText.CONNECTED) {
                 if (connectedSinceStart) approvedMemorySync?.requestSync()
                 memoryCandidates?.wake()
+                workIntents?.wake()
                 connectedSinceStart = true
             }
             publish(true, displayStatus(text))
@@ -434,6 +534,13 @@ class NodeConnectionService : Service() {
         // The candidates that wait stay in the directory of the app and are sent by the next
         // uploader, under the very same intent.
         stopMemoryCandidates()
+        // The queue of the intents belongs to the node as well, so it ends with it. The intents that wait stay in the
+        // directory of the app and are sent by the next uploader, under the very same UUID and the very same signature.
+        stopWorkIntents()
+        // The gate of the phone use belongs to the node as well, so it ends with it. Every
+        // observation and every allow of the user of this device that is tied to the service
+        // is dropped when the platform unbinds the service itself.
+        PhoneUseHost.uninstall()
         // The generation moves on, so every callback of this client is stale from now on.
         generation.incrementAndGet()
         if (current == null) return

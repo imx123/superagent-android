@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    The configuration of the accessibility service of the controlled phone use.
+
+    The service is as narrow as the phone use needs:
+
+    - it retrieves the interactive windows, because the engine has to know which window is
+      really in front of the user before anything is read or driven;
+    - it retrieves the content of a window, because the engine reads the bounded structure of
+      the window of the target;
+    - it never takes a screenshot, so the service has no way to capture the screen;
+    - it never performs a gesture, so the service cannot be turned into a remote finger;
+    - it never filters a key and it never requests touch exploration.
+
+    The service reads no event: the events of the platform are configured only so the platform
+    does not complain about an empty configuration, and the service ignores every one of them.
+-->
+<accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+    android:accessibilityEventTypes="typeWindowStateChanged"
+    android:accessibilityFeedbackType="feedbackGeneric"
+    android:accessibilityFlags="flagRetrieveInteractiveWindows"
+    android:canPerformGestures="false"
+    android:description="@string/phone_use_accessibility_description"
+    android:canRetrieveWindowContent="true"
+    android:canTakeScreenshot="false"
+    android:notificationTimeout="0" />

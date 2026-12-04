@@ -126,6 +126,7 @@ class NodeAdbProvider : ContentProvider() {
             "trigger-schedule" -> triggerScheduleBundle()
             "trigger-status" -> triggerStatusBundle()
             "permission-sync-status" -> permissionSyncStatusBundle()
+            "phase6-status" -> Phase6AdbStatus.read(appContext())
             "memory-status" -> Bundle().apply {
                 val state = ApprovedMemoryRuntime.snapshot()
                 val candidates = MemoryCandidateStatus.snapshot()

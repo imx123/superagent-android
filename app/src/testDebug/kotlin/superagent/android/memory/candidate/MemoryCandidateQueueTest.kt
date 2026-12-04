@@ -151,6 +151,78 @@ class MemoryCandidateQueueTest {
     }
 
     @Test
+    fun aRecordWhoseReviewWasNeverLearnedIsUnknownAndNeverApproved() {
+        val queue = MemoryCandidateQueue(folder.newFolder("queue"))
+        val entry = statement()
+        queue.enqueue(entry)
+        queue.settle(entry, MemoryCandidateState.SUBMITTED, "queued", "")
+
+        val state = queue.summary()
+
+        // The control plane took the candidate; what it decided about it is not known here.
+        assertEquals(1, state.submitted)
+        assertEquals(1, state.reviewUnknown)
+        assertEquals(0, state.reviewApproved)
+        assertEquals(0, state.reviewPending)
+        assertEquals(0, state.reviewRejected)
+    }
+
+    @Test
+    fun theReviewOfARecordSurvivesARestartAndCountsOnce() {
+        val directory = folder.newFolder("queue")
+        val first = MemoryCandidateQueue(directory)
+        val entry = statement()
+        first.enqueue(entry)
+        first.settle(entry, MemoryCandidateState.SUBMITTED, "queued", "")
+
+        assertTrue(first.markReview(entry.intentId, MemoryIngressReview.APPROVED))
+        // The same answer again is not a second write, and a state that is not one of the closed
+        // list is never written down.
+        assertTrue(first.markReview(entry.intentId, MemoryIngressReview.APPROVED))
+        assertFalse(first.markReview(entry.intentId, "probably-fine"))
+
+        val second = MemoryCandidateQueue(File(folder.root, "queue"))
+        val record = second.settled().single()
+        assertEquals(MemoryIngressReview.APPROVED, record.review)
+        val state = second.summary()
+        assertEquals(1, state.reviewApproved)
+        assertEquals(0, state.reviewUnknown)
+    }
+
+    @Test
+    fun aRecordOfAnOlderBuildCarriesNoReviewAndIsStillRead() {
+        val directory = folder.newFolder("queue")
+        val entry = statement()
+        MemoryCandidateQueue(directory).let { queue ->
+            queue.enqueue(entry)
+            queue.settle(entry, MemoryCandidateState.SUBMITTED, "queued", "")
+        }
+        // A file that was written before the review was ever asked about.
+        val file = File(File(directory, "settled"), "${entry.intentId}.json")
+        val body = Json.parseToJsonElement(file.readText()) as JsonObject
+        val older = JsonObject(body.filterKeys { it != "review" })
+        file.writeText(older.toString())
+
+        val record = MemoryCandidateQueue(directory).settled().single()
+
+        assertEquals(entry.intentId, record.intentId)
+        assertEquals("", record.review)
+    }
+
+    @Test
+    fun theReviewOfACandidateThatWasRefusedForGoodIsNotWritten() {
+        val queue = MemoryCandidateQueue(folder.newFolder("queue"))
+        val entry = statement()
+        queue.enqueue(entry)
+        queue.settle(entry, MemoryCandidateState.NEEDS_CONFIRMATION, "", "key_revoked")
+
+        assertFalse(queue.markReview(entry.intentId, MemoryIngressReview.APPROVED))
+
+        assertEquals("", queue.settled().single().review)
+        assertEquals(0, queue.summary().reviewApproved)
+    }
+
+    @Test
     fun anIntentThatIsNotUsableIsRefused() {
         val queue = MemoryCandidateQueue(folder.newFolder("queue"))
 

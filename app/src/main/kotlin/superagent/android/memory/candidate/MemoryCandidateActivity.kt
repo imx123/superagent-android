@@ -19,8 +19,13 @@ import android.widget.RadioGroup
 import android.widget.ScrollView
 import android.widget.TextView
 import java.lang.ref.WeakReference
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import superagent.android.BuildConfig
 import superagent.android.memory.downlink.ApprovedMemoryActivity
+import superagent.android.memory.downlink.ApprovedMemoryPhase
+import superagent.android.memory.downlink.ApprovedMemoryRuntime
 import superagent.android.node.NodeConnectionHost
 import superagent.android.node.NodeConnectionService
 import superagent.android.node.NodeCredentialStore
@@ -66,6 +71,15 @@ class MemoryCandidateActivity : Activity() {
 
     /** The state of the queue, as it is shown. */
     private lateinit var stateLabel: TextView
+
+    /** The state of the review of the candidates the control plane took, as it is shown. */
+    private lateinit var reviewLabel: TextView
+
+    /** The state of the local cache of the approved memories, as it is shown. */
+    private lateinit var cacheLabel: TextView
+
+    /** The records of the candidates that are settled, as they are shown. */
+    private lateinit var recordsColumn: LinearLayout
 
     /** The line that tells what happened. */
     private lateinit var statusLabel: TextView
@@ -210,6 +224,27 @@ class MemoryCandidateActivity : Activity() {
             setPadding(0, 0, 0, dp(8))
         }
         column.addView(stateLabel)
+
+        reviewLabel = TextView(this).apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            setPadding(0, 0, 0, dp(4))
+        }
+        column.addView(reviewLabel)
+        column.addView(Button(this).apply {
+            text = "刷新审核状态"
+            setOnClickListener { onRefreshReviewClicked() }
+        })
+        recordsColumn = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, dp(4), 0, dp(8))
+        }
+        column.addView(recordsColumn)
+
+        cacheLabel = TextView(this).apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            setPadding(0, 0, 0, dp(8))
+        }
+        column.addView(cacheLabel)
 
         statusLabel = TextView(this).apply {
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
@@ -592,12 +627,25 @@ class MemoryCandidateActivity : Activity() {
         else -> "$scopeType $scopeId"
     }
 
+    /**
+     * Asks the uploader of the running node for a round.
+     *
+     * The screen holds no credential, so it never asks the control plane itself: it only wakes the
+     * uploader of the node, which is the one that may ask. The button never takes the focus away
+     * from a field, so a statement that is being typed is not interrupted.
+     */
+    private fun onRefreshReviewClicked() {
+        MemoryCandidatePump.wake()
+        setStatus("已请求刷新：节点连接运行时会向控制端询问审核结果。")
+        refresh()
+    }
+
     /** Shows the state of the queue. */
     private fun renderState(state: MemoryQueueState) {
         if (!this::stateLabel.isInitialized) return
         val text = buildString {
             append("队列：待发送 ").append(state.pending)
-            append(" · 已提交 ").append(state.submitted)
+            append(" · 已提交/待审核 ").append(state.submitted)
             append(" · 需重新确认 ").append(state.needsConfirmation)
             if (state.lastStatus.isNotEmpty()) {
                 append("\n最近一次提交：").append(MemoryIngressReason.describeStatus(state.lastStatus))
@@ -607,6 +655,99 @@ class MemoryCandidateActivity : Activity() {
             }
         }
         stateLabel.text = text
+        renderReview(state)
+        renderCache()
+    }
+
+    /**
+     * Shows what the control plane decided about the candidates it took.
+     *
+     * The line is about the review of the candidates of this device and about nothing else: a
+     * candidate that was taken is not a candidate that was approved, and a candidate whose review
+     * this device never learned is shown as unknown.
+     */
+    private fun renderReview(state: MemoryQueueState) {
+        if (!this::reviewLabel.isInitialized) return
+        reviewLabel.text = if (state.submitted == 0) {
+            "审核结果：还没有已提交的候选。"
+        } else {
+            buildString {
+                append("审核结果（由控制端答复）：等待审核 ").append(state.reviewPending)
+                append(" · 已通过 ").append(state.reviewApproved)
+                append(" · 未通过 ").append(state.reviewRejected)
+                append(" · 未知 ").append(state.reviewUnknown)
+            }
+        }
+    }
+
+    /**
+     * Shows the state of the local cache of the approved memories.
+     *
+     * This is the published side — what was synced down to this device — and it is a different
+     * thing from the review of the candidates this device sent. The line says so, so a number of
+     * the cache is never read as a review result.
+     */
+    private fun renderCache() {
+        if (!this::cacheLabel.isInitialized) return
+        val state = ApprovedMemoryRuntime.snapshot()
+        val phase = when (state.phase) {
+            ApprovedMemoryPhase.IDLE -> "空闲"
+            ApprovedMemoryPhase.SYNCING -> "同步中"
+            ApprovedMemoryPhase.FAILED -> "上次同步失败"
+            ApprovedMemoryPhase.BLOCKED -> "被控制面拒绝"
+        }
+        val last = if (state.lastSyncAt > 0L) {
+            SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault()).format(Date(state.lastSyncAt))
+        } else {
+            "尚未同步"
+        }
+        val reason = if (state.code.isEmpty()) "" else "（${state.code}）"
+        cacheLabel.text = "已审核记忆的本机同步缓存（与上面的审核结果不是同一件事）：$phase$reason · " +
+            "本机 ${state.records} 条 · 上次同步 $last"
+    }
+
+    /**
+     * Shows the records of the candidates that are settled.
+     *
+     * A record carries no text of a candidate, so the list shows what happened to an intent and
+     * what was decided about it, and nothing that was said. A record whose review this device never
+     * learned says so.
+     */
+    private fun renderRecords() {
+        if (!this::recordsColumn.isInitialized) return
+        recordsColumn.removeAllViews()
+        val meta = nodeMeta()
+        val queue = if (meta == null) null else queueOf(meta)
+        val records = if (queue == null) emptyList() else runCatching {
+            queue.settled(RECORD_LIMIT)
+        }.getOrDefault(emptyList())
+        if (records.isEmpty()) {
+            recordsColumn.addView(TextView(this).apply {
+                text = "还没有已结算的候选记录。"
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            })
+            return
+        }
+        for (record in records) {
+            recordsColumn.addView(TextView(this).apply {
+                val review = if (record.state == MemoryCandidateState.SUBMITTED) {
+                    " · 审核：${MemoryIngressReason.describeReview(record.review)}"
+                } else {
+                    ""
+                }
+                val reason = if (record.reason.isEmpty()) "" else " · ${MemoryIngressReason.describe(record.reason)}"
+                text = "· ${record.intentId} · ${describeRecordState(record.state)}$review$reason"
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                setPadding(0, dp(2), 0, dp(2))
+            })
+        }
+    }
+
+    /** The state of a settled record, as the person reads it. */
+    private fun describeRecordState(state: MemoryCandidateState): String = when (state) {
+        MemoryCandidateState.SUBMITTED -> "已提交"
+        MemoryCandidateState.NEEDS_CONFIRMATION -> "需重新确认"
+        MemoryCandidateState.PENDING -> "待发送"
     }
 
     /** Shows the node of this device and whether it is running. */
@@ -662,6 +803,7 @@ class MemoryCandidateActivity : Activity() {
     private fun refresh() {
         renderNode()
         renderState(MemoryCandidateStatus.snapshot())
+        renderRecords()
         renderRegistration()
     }
 
@@ -711,4 +853,9 @@ class MemoryCandidateActivity : Activity() {
     }
 
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
+
+    private companion object {
+        /** The number of the records of settled candidates the screen shows. */
+        const val RECORD_LIMIT = 20
+    }
 }

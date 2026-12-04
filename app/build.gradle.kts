@@ -46,5 +46,8 @@ dependencies {
     implementation("cc.noharry:agent-runtime:0.5.0")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     implementation("androidx.sqlite:sqlite-bundled:2.6.0")
+    // The persisted, unique, one shot work of a local reminder. The reminder falls back to
+    // this work whenever the platform does not allow an exact alarm.
+    implementation("androidx.work:work-runtime:2.11.2")
     testImplementation("junit:junit:4.13.2")
 }

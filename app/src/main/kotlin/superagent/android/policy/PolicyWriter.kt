@@ -51,6 +51,12 @@ internal object PolicyWriteRefusal {
 
     /** The store could not be written. */
     const val STORE_UNWRITABLE = "store-unwritable"
+
+    /** The expiry of the change is not an instant, so nothing was written. */
+    const val EXPIRY_REFUSED = "expiry-refused"
+
+    /** A deny may not carry an expiry: a revoke that ran out would open again on its own. */
+    const val EXPIRY_ON_DENY_REFUSED = "expiry-on-deny-refused"
 }
 
 /**
@@ -157,6 +163,101 @@ internal class PolicyOperator internal constructor(private val writer: PolicyWri
             note = note,
             origin = PolicyChange.ORIGIN_TRUSTED_UI,
             syncBaseRevision = syncBaseRevision,
+        ),
+    )
+
+    /**
+     * Takes one exact resource of one capability of one session away, because the user of this
+     * device asked for it on the private screen of the policy.
+     *
+     * The change carries its own trusted origin, so the sync reads it as exactly what it is —
+     * the subtraction of one named resource — and never as a revoke of the whole capability or
+     * of the whole session. It names the resource that goes away and never the resources that
+     * stay, so the control plane does not need to have seen the whole reach of the grant.
+     */
+    fun revokeResourceByUser(
+        session: PolicySessionKey,
+        capability: PolicyCapability,
+        subject: String,
+        note: String = "",
+        syncBaseRevision: Long? = null,
+    ): PolicyWriteResult = writer.record(
+        PolicyChangeRequest(
+            session = session,
+            capability = capability,
+            subject = subject,
+            effect = PolicyEffect.DENY,
+            authority = PolicyAuthority.LOCAL,
+            note = note,
+            origin = PolicyChange.ORIGIN_TRUSTED_EXACT_REVOKE,
+            syncBaseRevision = syncBaseRevision,
+        ),
+    )
+
+    /**
+     * Sets, shortens, extends or takes away the term of one allow of one session, because the
+     * user of this device asked for it on the private screen.
+     *
+     * The change carries its own trusted origin, so the sync reads it as exactly what it is — a
+     * change of the term of an allow — and never as a grant, as a revoke or as a subtraction of
+     * one resource. It is an allow of the same capability and the same resource the user saw, so
+     * the decision of the store is the decision of the user from the next call on.
+     *
+     * The term of **one exact resource** is a fact of this device and is not sent: the wire
+     * carries the term of a whole capability and has no shape for the term of one resource of
+     * it, and a term of one resource may never become a term of every resource.
+     *
+     * A `null` term is the absence of a term and never a special date, so an allow that is made
+     * permanent again is written the way an allow that never had a term is written.
+     */
+    fun setExpiryByUser(
+        session: PolicySessionKey,
+        capability: PolicyCapability,
+        subject: String? = null,
+        expiresAt: String? = null,
+        note: String = "",
+        syncBaseRevision: Long? = null,
+    ): PolicyWriteResult = writer.record(
+        PolicyChangeRequest(
+            session = session,
+            capability = capability,
+            subject = subject,
+            effect = PolicyEffect.ALLOW,
+            authority = PolicyAuthority.LOCAL,
+            note = note,
+            origin = PolicyChange.ORIGIN_TRUSTED_EXPIRY,
+            syncBaseRevision = syncBaseRevision,
+            expiresAt = expiresAt,
+        ),
+    )
+
+    /**
+     * Writes back one entry that a conflict took away, because the person decided and the chosen side holds it again.
+     *
+     * It is the **only** way an inbound fact of the control plane writes an allow, and it is narrow on purpose: it
+     * names one session, one capability and one exact resource that this device held before the conflict, it carries
+     * the authority that entry had before the conflict, and it never widens the reach of anything. The caller has
+     * already checked that the temporary denial of the conflict is still the last word of this device — a later deny of
+     * the user, or a later term of the user, is a decision of its own and is never touched.
+     *
+     * A `null` term is the absence of a term and never a special date.
+     */
+    fun restoreAfterConflictResolution(
+        session: PolicySessionKey,
+        capability: PolicyCapability,
+        subject: String,
+        authority: PolicyAuthority,
+        expiresAt: String? = null,
+    ): PolicyWriteResult = writer.record(
+        PolicyChangeRequest(
+            session = session,
+            capability = capability,
+            subject = subject,
+            effect = PolicyEffect.ALLOW,
+            authority = authority,
+            note = "",
+            origin = PolicyChange.ORIGIN_CONFLICT_RESOLUTION,
+            expiresAt = expiresAt,
         ),
     )
 

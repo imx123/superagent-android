@@ -45,6 +45,9 @@ import superagent.android.node.NodeCommandOutcome
 import superagent.android.node.NodeWorkerArchiveBridge
 import superagent.android.node.NodeWorkerPermission
 import superagent.android.node.NodeWorkerPermissionBridge
+import superagent.android.phoneuse.PhoneUseHost
+import superagent.android.phoneuse.PhoneUseTool
+import superagent.android.phoneuse.PhoneUseToolGate
 
 /**
  * One observation of the worker.
@@ -928,15 +931,26 @@ internal class AndroidWorkerRuntime(
         // this session alone, so a report can never name another session than its own.
         val gate = if (command.reportAllowed) reportGate(command, threadId) else null
         val builder = AgentRuntimeBuilder.create().model(model)
-        val withTools = if (gate != null) {
+        var withTools = if (gate != null) {
             builder.tools(AndroidWorkerReportTool.provider(gate))
         } else {
             builder
         }
+        // The tools of the controlled phone use are installed only for a role profile that names
+        // them, and only while the node of this device really installed a policy gate for them.
+        // A role that does not name the phone use never sees the tools at all.
+        val phoneUse = if (command.phoneUseTools.isNotEmpty() && PhoneUseHost.isInstalled) {
+            PhoneUseToolGate(command.sessionId, command.phoneUseTools)
+        } else {
+            null
+        }
+        if (phoneUse != null) {
+            withTools = withTools.tools(PhoneUseTool.provider(phoneUse, command.phoneUseTools))
+        }
         val prepared = if (command.prompt != null) withTools.instructions(command.prompt) else withTools
         val runtime = prepared
             .virtualWorkspace(emptyWorkspace())
-            .hook(WorkerPolicyHook(threadId, command.denied, gate))
+            .hook(WorkerPolicyHook(threadId, command.denied, gate, phoneUse))
             .build()
         val thread = try {
             runtime.startThread(ThreadOptions(threadId = threadId))
@@ -1548,6 +1562,8 @@ private class WorkerCreate(
     val denied: Set<String>,
     /** True when the role profile of the session asks for the report of the state of the work. */
     val reportAllowed: Boolean,
+    /** True when the role profile of the session asks for the tools of the controlled phone use. */
+    val phoneUseTools: Set<String>,
     val permission: String,
     /**
      * The credential of the session of the control plane.
@@ -1563,6 +1579,7 @@ private class WorkerCreate(
         generations.fingerprint(), workspace,
         profileName.orEmpty(), model.orEmpty(), prompt.orEmpty(),
         denied.sorted().joinToString(separator = ","),
+        phoneUseTools.sorted().joinToString(separator = ","),
     ).joinToString(separator = "|")
 }
 
@@ -1617,6 +1634,14 @@ private class WorkerPolicyHook(
     private val denied: Set<String>,
     /** The gate of the report tool. It is null when the role profile does not ask for it. */
     private val report: AndroidWorkerReportGate?,
+    /**
+     * The gate of the tools of the controlled phone use.
+     *
+     * It is null unless the role profile of the session names the phone use and the node of this
+     * device really installed a policy gate for it, so a session without it can never reach the
+     * screen of the device.
+     */
+    private val phoneUse: PhoneUseToolGate? = null,
 ) : RuntimeHook {
     override suspend fun onPreToolUse(call: ToolUse, context: HookContext): HookDecision {
         if (context.sessionId != sessionId) {
@@ -1646,6 +1671,24 @@ private class WorkerPolicyHook(
                 HookDecision.Deny(reason = REPORT_DENIED)
             }
         }
+        if (call.source == ToolSource.BACKEND && PhoneUseTool.isCall(call.toolName)) {
+            // The tools of the phone use are the only operations that reach the screen of this
+            // device. They are allowed here only when the role profile of the session names them
+            // and the policy store of this device allows the tool scope of this canonical
+            // session. The arguments of the call are read here, before the call is allowed, and
+            // the tool of the runtime then really runs the request. Everything else about the
+            // request is decided by the engine, which reads the policy of the target and the
+            // screen of right now.
+            val gate = phoneUse ?: return HookDecision.Deny(reason = PHONE_USE_DENIED)
+            val toolCallId = call.toolCallId.takeIf { it.isNotBlank() && it.length <= 512 }
+                ?: return HookDecision.Deny(reason = PHONE_USE_DENIED)
+            val capture = gate.capture(call.toolName, call.argumentsJson, "${context.runId}/$toolCallId")
+            return if (capture.queued) {
+                HookDecision.Allow()
+            } else {
+                HookDecision.Deny(reason = PHONE_USE_DENIED)
+            }
+        }
         if (call.toolName in denied) {
             return HookDecision.Deny(reason = "The tool is denied to the worker session")
         }
@@ -1662,6 +1705,9 @@ private class WorkerPolicyHook(
     companion object {
         /** The refusal of a report. It names no session, no ticket and no reason of the disk. */
         private const val REPORT_DENIED = "The worker session has no grant for this report"
+
+        /** The refusal of the phone use. It names no session, no target and no reason of the policy. */
+        private const val PHONE_USE_DENIED = "The worker session has no grant for the phone use"
     }
 }
 
@@ -1701,6 +1747,7 @@ private fun parseCreate(payload: JsonObject): WorkerCreate? {
         prompt = instructions,
         denied = deniedTools(profile),
         reportAllowed = allowsReport(profile),
+        phoneUseTools = phoneUseTools(profile),
         permission = profile.permission,
         token = token,
     )
@@ -1720,10 +1767,29 @@ private fun deniedTools(profile: RoleProfile): Set<String> {
     val denied = mutableSetOf<String>()
     denied += profile.deny
     val reportAllowed = allowsReport(profile)
+    val phoneUseAllowed = phoneUseTools(profile)
     profile.tools.forEach { tool ->
-        if (!reportAllowed || !isReportToolName(tool)) denied += tool
+        val report = reportAllowed && isReportToolName(tool)
+        val phoneUse = PhoneUseTool.qualifiedNameOf(tool) in phoneUseAllowed
+        if (!report && !phoneUse) denied += tool
     }
     return denied
+}
+
+/**
+ * True when the role profile of a session asks for the tools of the controlled phone use.
+ *
+ * The profile grants the phone use only when it names it and does not forbid it. A profile that
+ * names another tool only never reaches the screen of this device. Naming the phone use is not
+ * enough on its own: the policy store of this device still has to allow the tool scope of the
+ * session, and the engine still asks the gateway for every target.
+ */
+private fun phoneUseTools(profile: RoleProfile): Set<String> {
+    if (profile.deny.any { it == "phone-use" || it == "phone_use" }) return emptySet()
+    val role = profile.tools.mapNotNull(PhoneUseTool::qualifiedNameOf).toSet()
+    val mandate = profile.mandateTools.mapNotNull(PhoneUseTool::qualifiedNameOf).toSet()
+    val denied = profile.deny.mapNotNull(PhoneUseTool::qualifiedNameOf).toSet()
+    return role.intersect(mandate) - denied
 }
 
 /**
@@ -1797,6 +1863,7 @@ private class RoleProfile(
     val name: String?,
     val prompt: String?,
     val tools: List<String>,
+    val mandateTools: List<String>,
     val deny: List<String>,
     val model: String?,
     val permission: String,
@@ -1815,12 +1882,13 @@ private fun JsonObject.roleProfile(): RoleProfile? {
     val prompt = body.textValue("prompt", AndroidWorkerRuntime.MAX_PROMPT_LENGTH)
     val tools = body.stringList("tools") ?: return null
     val deny = body.stringList("deny") ?: return null
+    val mandateTools = if ("mandateTools" in body) body.stringList("mandateTools") ?: return null else emptyList()
     // The tier of the profile. It is bounded and it grants nothing here. Its value is never
     // compared to a name: the tier of the control plane names what it asks for, and this node
     // grants nothing of it.
     val permission = body.textValue("permission", AndroidWorkerRuntime.MAX_TIER_LENGTH) ?: return null
     val model = body.modelName()
-    return RoleProfile(name, prompt, tools, deny, model, permission)
+    return RoleProfile(name, prompt, tools, mandateTools, deny, model, permission)
 }
 
 /**
