@@ -48,6 +48,8 @@
             android:excludeFromRecents="true" android:windowSoftInputMode="adjustResize">
             <intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter>
         </activity>
+        <activity android:name=".phone.PhonePairActivity" android:exported="false"
+            android:excludeFromRecents="true" android:label="配对 Windows" android:windowSoftInputMode="adjustResize" />
         <activity
             android:name=".node.NodeConnectionActivity"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden"
@@ -62,7 +64,7 @@
             android:enabled="${showStandardLaunchers}"
             android:exported="true"
             android:label="节点连接"
-            android:targetActivity=".node.NodeConnectionActivity">
+            android:targetActivity=".phone.PhonePairActivity">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />

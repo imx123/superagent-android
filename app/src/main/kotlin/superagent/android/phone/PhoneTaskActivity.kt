@@ -50,7 +50,7 @@ class PhoneTaskActivity : TrialActivity() {
     private val replies = mutableStateMapOf<String, String>()
     private fun say(s: String) { status = s }
     private fun time(t:Long)=DateFormat.getDateTimeInstance(DateFormat.SHORT,DateFormat.SHORT).format(Date(t))
-    private fun envelope()=NodeCredentialStore(this).read()?:error("先在节点连接页保存配对凭据。")
+    private fun envelope()=NodeCredentialStore(this).read()?:error("先打开「配对 Windows」连接电脑。")
     private fun installation()=MemoryInstallationStore.open(this).read()?:error("先在「安装公钥登记」生成并登记安装公钥。")
     private fun identity(n:NodeEnrollment)=listOf(n.nodeId,n.endpoint.trimEnd('/'),n.tlsFingerprint.orEmpty(),installation().installationId,installation().keyId).joinToString("\n")
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -105,8 +105,7 @@ class PhoneTaskActivity : TrialActivity() {
                         },
                         preview = { if (useNotifications || useCalendar) prepare() else prepareRouter() },
                         sources = { go(TrialSourcesActivity::class.java) },
-                        setup = { go(NodeConnectionActivity::class.java) },
-                        installation = { go(superagent.android.local.intent.WorkIntentActivity::class.java) },
+                        setup = { go(PhonePairActivity::class.java) },
                         open = { detail(it) }, home = ::home, refresh = { read(requestGrant = true) },
                         dismiss = { modal = null },
                         followup = { followup = it }, shareCounts = { shareCounts = it }, forward = ::forward,

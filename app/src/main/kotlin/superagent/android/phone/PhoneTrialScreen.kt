@@ -39,7 +39,6 @@ internal data class TrialActions(
     val preview: () -> Unit,
     val sources: () -> Unit,
     val setup: () -> Unit,
-    val installation: () -> Unit,
     val open: (String) -> Unit,
     val home: () -> Unit,
     val refresh: () -> Unit,
@@ -132,7 +131,6 @@ internal fun PhoneTrialScreen(
                     item { HorizontalDivider(Modifier.padding(vertical = 8.dp)) }
                     item { NavigationDrawerItem(label = { Text("通知与日历") }, selected = false, onClick = { closeThen(events.sources) }) }
                     item { NavigationDrawerItem(label = { Text("Windows 配对 / 网络") }, selected = false, onClick = { closeThen(events.setup) }) }
-                    item { NavigationDrawerItem(label = { Text("安装公钥登记") }, selected = false, onClick = { closeThen(events.installation) }) }
                 }
             }
         },
@@ -157,6 +155,9 @@ internal fun PhoneTrialScreen(
                         LazyColumn(Modifier.weight(1f), contentPadding = PaddingValues(vertical = 10.dp),
                             verticalArrangement = Arrangement.spacedBy(12.dp)) {
                             item {
+                                if (route == "Windows 未配对") {
+                                    FilledTonalButton(onClick = events.setup) { Text("配对 Windows") }
+                                }
                                 Text("今天交办什么？", style = MaterialTheme.typography.headlineMedium)
                                 Spacer(Modifier.height(4.dp))
                                 Text("不选来源，任务直接交给 Windows；选择通知或日历，先预览确认再发送。",
