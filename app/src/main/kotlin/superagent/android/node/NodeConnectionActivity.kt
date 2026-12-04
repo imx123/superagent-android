@@ -192,6 +192,7 @@ class NodeConnectionActivity : Activity() {
             target.renderMemoryState(state)
         }
         applyPendingAction()
+        NodeConnectionService.resumeFromForeground(this)
     }
 
     override fun onStop() {
@@ -275,7 +276,7 @@ class NodeConnectionActivity : Activity() {
         nodeIdInput = addField("节点 ID")
         bearerInput = addField("节点 Bearer（只保存在本机加密存储中）")
         configureSecretField(bearerInput)
-        fingerprintInput = addField("证书 SHA-256 指纹（可选，64 位十六进制）")
+        fingerprintInput = addField("证书 SHA-256 指纹（64 位十六进制，请与 Windows 核对）")
 
         column.addView(TextView(this).apply {
             text = "Bearer 只会写入本机加密存储，界面不会回显，也不会写入剪贴板。"
@@ -552,8 +553,12 @@ class NodeConnectionActivity : Activity() {
             setStatus("提示：证书指纹必须是 64 位十六进制的 SHA-256 值。")
             return false
         }
+        val next = NodeEnrollment(endpoint, nodeId, credential, fingerprint)
+        val prior = runCatching { store.read() }.getOrNull()
         try {
-            store.write(NodeEnrollment(endpoint, nodeId, credential, fingerprint))
+            store.write(next)
+            // Save alone must never run a Worker on new credentials or keep an old connection alive.
+            if (prior != next && (prior != null || NodeConnectionService.snapshot().running)) haltService()
         } catch (failure: Exception) {
             setStatus("提示：凭据保存失败（${failure.javaClass.simpleName}）。")
             return false

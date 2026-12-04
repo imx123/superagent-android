@@ -275,6 +275,22 @@ class OutboundNodeClientTest {
     }
 
     @Test
+    fun aChangedCertificateStopsTheStreamWithoutRetryOrRegistration() {
+        val transport = ScriptedTransport()
+        transport.script(ScriptedTransport.Step.Failure(NodeTransportException(NodeFailureReason.TRUST)))
+        val states = CopyOnWriteArrayList<String>()
+        val client = OutboundNodeClient { states.add(it) }
+        client.transportFactory = NodeTransportFactory { transport }
+        try {
+            client.start(config("node-pin-change"))
+            assertTrue(waitUntil { NodeStatusText.TRUST_REJECTED in states })
+            Thread.sleep(800) // longer than initial retry
+            assertEquals(1, transport.openedWith.size)
+            assertTrue(transport.observations.isEmpty())
+        } finally { client.close() }
+    }
+
+    @Test
     fun aRefusedCredentialStopsTheClient() {
         val nodeId = "node-android-refused"
         val transport = ScriptedTransport()

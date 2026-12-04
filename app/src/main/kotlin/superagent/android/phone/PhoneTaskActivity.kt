@@ -25,6 +25,10 @@ class PhoneTaskActivity : TrialActivity() {
     private val ui=Handler(Looper.getMainLooper())
     @Volatile private var visible=false
     private var epoch=0
+    private val recovery = TrialReadRecovery()
+    private var pendingRead: Runnable? = null
+    private var nodeObserver: AutoCloseable? = null
+    private var nodeState = NodeConnectionService.snapshot()
     private var busy by mutableStateOf(false)
     @Volatile private var page = "home"
     @Volatile private var current = ""
@@ -103,7 +107,7 @@ class PhoneTaskActivity : TrialActivity() {
                         sources = { go(TrialSourcesActivity::class.java) },
                         setup = { go(NodeConnectionActivity::class.java) },
                         installation = { go(superagent.android.local.intent.WorkIntentActivity::class.java) },
-                        open = { detail(it) }, home = ::home, refresh = ::read,
+                        open = { detail(it) }, home = ::home, refresh = { read(requestGrant = true) },
                         dismiss = { modal = null },
                         followup = { followup = it }, shareCounts = { shareCounts = it }, forward = ::forward,
                         reply = { key, text -> replies[key] = text },
@@ -124,11 +128,20 @@ class PhoneTaskActivity : TrialActivity() {
     override fun onResume() {
         super.onResume()
         visible = true
+        NodeConnectionService.resumeFromForeground(this)
+        nodeObserver = NodeConnectionService.observe { observed ->
+            if (visible) {
+                nodeState = observed
+                updatePairingStatus()
+            }
+        }
         if (page == "home") updateChrome() else if (page == "detail") read()
     }
 
     override fun onPause() {
         visible = false
+        nodeObserver?.close(); nodeObserver = null
+        cancelPendingRead()
         wireInUse.get()?.cancel()
         epoch++
         busy = false
@@ -150,6 +163,7 @@ class PhoneTaskActivity : TrialActivity() {
     private fun startPage(key: String) {
         wireInUse.get()?.cancel()
         page = key
+        cancelPendingRead()
         epoch++
         busy = false
         modal = null
@@ -161,10 +175,15 @@ class PhoneTaskActivity : TrialActivity() {
     private fun updateChrome() {
         notificationStatus = sources.notificationStatus()
         calendarStatus = sources.calendarStatus()
-        pairingStatus = runCatching {
-            if (NodeCredentialStore(this).readMeta() != null) "Windows 配对已保存" else "Windows 未配对"
-        }.getOrDefault("Windows 配对配置无效")
+        updatePairingStatus()
         recent = ids().map { TrialRecent(it, taskLabel(it), prefs.getString("phase:$it", "").orEmpty()) }
+    }
+
+    private fun updatePairingStatus() {
+        pairingStatus = runCatching {
+            if (NodeCredentialStore(this).readMeta() == null) "Windows 未配对"
+            else "Windows 配对已保存 · " + nodeState.status
+        }.getOrDefault("Windows 配对配置无效")
     }
 
     private fun home() {
@@ -209,10 +228,11 @@ class PhoneTaskActivity : TrialActivity() {
             if (visible && epoch == whenShown && !busy) act()
         }
     }
-    private fun checkLan(n:NodeEnrollment):Boolean {
+    private fun checkLan(n:NodeEnrollment, requestGrant: Boolean = true):Boolean {
         if(!PhoneLanAccess.missing(this,n.endpoint))return true
         say("直连局域网需要系统本地网络权限；授权后请重新预览或刷新。")
-        PhoneLanAccess.request(this);return false
+        if (requestGrant) PhoneLanAccess.request(this)
+        return false
     }
     private fun <T> work(block:()->T,ok:(T)->Unit){
         if(busy||!visible)return
@@ -224,8 +244,20 @@ class PhoneTaskActivity : TrialActivity() {
                     val msg=when(e){
                         is PhoneRefused->when(e.code){"trial_disabled"->"主控未开启试用数据入口";"not_found"->"主控未找到属于本安装的此单；不要自动重发";"signature_or_key_refused"->"安装签名或登记被拒绝";"recipient_changed","view_changed","proposal_changed"->"目标或任务已改变，请刷新后重新确认";else->"主控拒绝：${e.code.ifEmpty{e.status.toString()}}"}
                         is IllegalArgumentException,is IllegalStateException->e.message?.take(120)?:"配置或范围变化"
-                        else->"连接未证实（离线、TLS 或局域网权限）；未把旧结果当成最新，也不会自动重发。"
-                    };say(msg)
+                        else->if (NodeTls.trustFailure(e)) "证书验证失败，已停止自动查询；请与 Windows 核对证书。" else "连接未证实；不会自动重发任务或操作。"
+                    }
+                    // The write may have reached Windows. Reconcile by signed read of the SAME
+                    // task only. Never replay a preview, submit, forward, reply, approval or stop.
+                    if (page == "detail") {
+                        live = null
+                        modal = null
+                        pendingRead?.let(ui::removeCallbacks); pendingRead = null
+                        val delay = recovery.afterFailure(e)
+                        if (delay != null) {
+                            say("连接未证实；稍后自动按原编号查回，不重发任务。")
+                            scheduleRefresh(epoch, delay)
+                        } else say(msg)
+                    } else say(msg)
                 }
             }
         }
@@ -329,9 +361,9 @@ class PhoneTaskActivity : TrialActivity() {
             else "上次核对：" + time(checked) + "（缓存，仅供参考）：" + prefs.getString("phase:$id", "未知") + "；正在等待新回执。")
         if (refresh && visible) read()
     }
-    private fun read(){
+    private fun read(requestGrant: Boolean = false){
         val n=runCatching{envelope()}.getOrElse{say("未配对或无法读取凭据");return}
-        if(!checkLan(n))return
+        if(!checkLan(n, requestGrant))return
         act("read",buildJsonObject{},false)
     }
     private fun act(action:String,values:JsonObject,mutating:Boolean, acknowledged: () -> Unit = {}){
@@ -412,15 +444,27 @@ class PhoneTaskActivity : TrialActivity() {
         prefs.edit().putLong("checked:$current", now).putString("phase:$current", word).apply()
         say("最近核对：" + time(now) + "\n" + word + j.string("note").let { if (it.isBlank()) "" else "\n$it" })
         ui.removeCallbacksAndMessages(null)
+        recovery.reset()
         if (phase in setOf("reading", "router", "forwarding") && visible) scheduleRefresh(epoch)
     }
 
-    private fun scheduleRefresh(token: Int) {
-        ui.postDelayed({
-            if (visible && epoch == token && page == "detail") {
-                if (!busy && modal == null && followup.isBlank() && replies.values.none { it.isNotBlank() }) read()
+    private fun cancelPendingRead() {
+        pendingRead?.let(ui::removeCallbacks)
+        pendingRead = null
+        recovery.reset()
+    }
+
+    private fun scheduleRefresh(token: Int, delay: Long = 8_000L) {
+        pendingRead?.let(ui::removeCallbacks)
+        val ticket = TrialReadTicket(current, token)
+        val next = Runnable {
+            pendingRead = null
+            if (ticket.isCurrent(current, epoch, visible && page == "detail")) {
+                if (!busy && modal == null && (live == null || followup.isBlank() && replies.values.none { it.isNotBlank() })) read()
                 else scheduleRefresh(token)
             }
-        }, 8000)
+        }
+        pendingRead = next
+        ui.postDelayed(next, delay)
     }
 }

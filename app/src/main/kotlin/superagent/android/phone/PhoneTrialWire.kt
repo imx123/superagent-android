@@ -55,10 +55,10 @@ internal class PhoneTrialWire(private val enrollment: NodeEnrollment):java.io.Cl
         }.build()
         client.newCall(req).execute().use {
             val text=it.peekBody(65_537).bytes()
-            if(text.size>65_536)throw IOException("oversized")
+            if(text.size>65_536)throw PhoneProtocolFailure()
             val json=runCatching { Json.parseToJsonElement(text.toString(Charsets.UTF_8)).jsonObject }.getOrNull()
             if(!it.isSuccessful) throw PhoneRefused(it.code,json?.string("code")?.takeIf { c->c.matches(Regex("[a-z_]{1,48}")) }.orEmpty())
-            return json?:throw IOException("response_unknown")
+            return json?:throw PhoneProtocolFailure()
         }
     }
     fun cancel(){client.dispatcher.cancelAll()}

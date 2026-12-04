@@ -515,6 +515,10 @@ internal class OutboundNodeClient(
 
         /** Returns false when the loop has to stop instead of reconnecting. */
         private fun handleTransportFailure(failure: NodeTransportException): Boolean = when (failure.reason) {
+            NodeFailureReason.TRUST -> {
+                report(NodeStatusText.TRUST_REJECTED)
+                false
+            }
             NodeFailureReason.CREDENTIAL -> {
                 report(NodeStatusText.CREDENTIAL_REJECTED)
                 false

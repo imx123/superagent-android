@@ -14,6 +14,7 @@ internal object NodeStatusText {
     const val REGISTRATION_REFUSED = "注册请求不被接受，已拒绝"
     const val RECONNECTING = "连接中断，正在重连…"
     const val RESUMING = "按控制端要求恢复读取位置"
+    const val TRUST_REJECTED = "证书验证失败，连接已停止；请在 Windows 核对证书。"
     const val CREDENTIAL_REJECTED = "凭据被控制端拒绝，连接已停止"
     const val CONFIGURATION_REJECTED = "连接配置不被接受，连接已停止"
     const val PROTOCOL_ERROR = "控制端返回的数据无法识别，连接已停止"
