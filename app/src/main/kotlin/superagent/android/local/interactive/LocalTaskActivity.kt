@@ -1,7 +1,5 @@
 package superagent.android.local.interactive
 
-import android.app.Activity
-import android.app.AlertDialog
 import android.content.Context
 import android.content.Intent
 import android.net.ConnectivityManager
@@ -11,16 +9,34 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
-import android.text.InputType
-import android.text.method.PasswordTransformationMethod
-import android.util.TypedValue
 import android.view.View
 import android.view.WindowManager
-import android.widget.Button
-import android.widget.EditText
-import android.widget.LinearLayout
-import android.widget.ScrollView
-import android.widget.TextView
+import androidx.activity.compose.setContent
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Button
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.unit.dp
 import java.lang.ref.WeakReference
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -28,14 +44,41 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import superagent.android.BuildConfig
-import superagent.android.node.NodeConnectionService
 import superagent.android.nativecapability.LocalDeviceToolLedgers
 import superagent.android.nativecapability.LocalDeviceToolRecord
+import superagent.android.nativecapability.LocalDeviceToolStatus
 import superagent.android.nativecapability.LocalDeviceToolStatusText
 import superagent.android.nativecapability.LocalDeviceToolSwitch
 import superagent.android.nativecapability.NativeToolsActivity
+import superagent.android.node.NodeConnectionService
+import superagent.android.node.NodeServiceState
+import superagent.android.node.NodeStatusText
+import superagent.android.phone.Ledger
+import superagent.android.phone.LedgerRow
+import superagent.android.phone.TrialActivity
+import superagent.android.phone.TrialAlarm
+import superagent.android.phone.TrialNote
+import superagent.android.phone.TrialSection
+import superagent.android.phone.TrialSheet
+import superagent.android.phone.TrialTheme
+import superagent.android.phone.TrialTopBar
+import superagent.android.phone.WorkState
 import superagent.android.policy.PolicyManagement
+import superagent.android.worker.AndroidWorkerModelRouteMeta
 import superagent.android.worker.AndroidWorkerModelRouteValidator
+import superagent.android.worker.AndroidWorkerModelState
+
+/** The longest question the history shows in one line. */
+private const val MAX_PROMPT_PREVIEW = 200
+
+/** The number of the calls of the local device tool the screen shows. */
+private const val MAX_TOOL_RECORDS = 20
+
+/** The longest session the screen shows in one line. */
+private const val MAX_SESSION_PREVIEW = 12
+
+/** How the reading of the model settings went. */
+private enum class ModelRead { LOADING, READY, FAILED }
 
 /**
  * The screen of the local tasks of this device.
@@ -50,8 +93,11 @@ import superagent.android.worker.AndroidWorkerModelRouteValidator
  * device, in the private directory of the app and outside of the backup. A run that was in flight
  * when the process went away is shown as interrupted: it is never shown as completed and it is
  * never resumed, so the next run is the next tap of the person.
+ *
+ * The screen is a Compose page of this project: every state is a line and a word together, and
+ * the word never softens the state.
  */
-class LocalTaskActivity : Activity() {
+class LocalTaskActivity : TrialActivity() {
 
     private val session by lazy { LocalTaskSessionHolder.session(applicationContext) }
     private val launcher by lazy { LocalTaskSessionHolder.launcher(applicationContext) }
@@ -60,35 +106,51 @@ class LocalTaskActivity : Activity() {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
-    private lateinit var column: LinearLayout
-    private lateinit var networkLabel: TextView
-    private lateinit var controlLabel: TextView
-    private lateinit var modelLabel: TextView
-    private lateinit var phaseLabel: TextView
-    private lateinit var historyColumn: LinearLayout
-    private lateinit var inputField: EditText
-    private lateinit var runButton: Button
-    private lateinit var cancelButton: Button
+    /** The question of the person, as it is typed. */
+    private var inputText by mutableStateOf("")
 
-    private lateinit var settingsColumn: LinearLayout
-    private lateinit var toolStatus: TextView
-    private lateinit var toolHistoryColumn: LinearLayout
-    private lateinit var toolToggle: Button
-    private lateinit var toolRevoke: Button
-    private lateinit var settingsToggle: Button
-    private lateinit var providerField: EditText
-    private lateinit var modelField: EditText
-    private lateinit var baseUrlField: EditText
-    private lateinit var fingerprintField: EditText
-    private lateinit var apiKeyField: EditText
-    private lateinit var saveButton: Button
-    private lateinit var settingsStatus: TextView
-    private lateinit var currentRouteLabel: TextView
+    /** The state of the newest run, as the session reports it. */
+    private var phaseText by mutableStateOf("状态：尚未运行")
+    private var taskRunning by mutableStateOf(false)
+    private var historyEntries by mutableStateOf<List<LocalTaskEntry>>(emptyList())
+
+    /** The network of the phone, as the system reports it. */
+    private var networkChecked by mutableStateOf(false)
+    private var networkOnline by mutableStateOf(false)
+
+    /** The connection to the control plane, as the node service publishes it. */
+    private var controlState by mutableStateOf(NodeConnectionService.snapshot())
+
+    /** The model that is configured on this device, as the gateway reports it. */
+    private var modelRead by mutableStateOf(ModelRead.LOADING)
+    private var modelState by mutableStateOf<AndroidWorkerModelState?>(null)
+    private var modelMeta by mutableStateOf<AndroidWorkerModelRouteMeta?>(null)
+    private var modelRouteText by mutableStateOf("当前：读取中…")
+
+    /** The local device tool and the calls it made. */
+    private var toolEnabled by mutableStateOf(false)
+    private var toolStatusText by mutableStateOf("")
+    private var toolRecords by mutableStateOf<List<LocalDeviceToolRecord>>(emptyList())
+    private var toolToggleLabel by mutableStateOf("开启本机工具")
+    private var toolToggleEnabled by mutableStateOf(true)
+    private var toolRevokeEnabled by mutableStateOf(false)
+
+    /** The note that asks the person for the consent of the next turn. */
+    private var toolConsent by mutableStateOf<LocalDeviceToolSwitch.Binding?>(null)
+    private var toolConsentText by mutableStateOf("")
+
+    /** The settings of the model, and the secret they carry. */
+    private var settingsVisible by mutableStateOf(false)
+    private var providerText by mutableStateOf("")
+    private var modelText by mutableStateOf("")
+    private var baseUrlText by mutableStateOf("")
+    private var fingerprintText by mutableStateOf("")
+    private var apiKeyText by mutableStateOf("")
+    private var saving by mutableStateOf(false)
+    private var settingsStatus by mutableStateOf("")
 
     private var sessionListener: AutoCloseable? = null
     private var controlObserver: AutoCloseable? = null
-    private var settingsVisible = false
-    private var saving = false
     private var networkObserver: ConnectivityManager.NetworkCallback? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -97,7 +159,67 @@ class LocalTaskActivity : Activity() {
         // The ledger of the local device tool is opened before anything may record into it, so a
         // call of a run that starts later is written to the history of this device.
         LocalDeviceToolLedgers.open(applicationContext)
-        buildUi()
+        setContent {
+            TrialTheme {
+                LocalTaskPage(
+                    inputText = inputText,
+                    phaseText = phaseText,
+                    taskRunning = taskRunning,
+                    historyEntries = historyEntries,
+                    networkChecked = networkChecked,
+                    networkOnline = networkOnline,
+                    controlState = controlState,
+                    modelRead = modelRead,
+                    modelState = modelState,
+                    modelMeta = modelMeta,
+                    modelRouteText = modelRouteText,
+                    toolEnabled = toolEnabled,
+                    toolStatusText = toolStatusText,
+                    toolRecords = toolRecords,
+                    toolToggleLabel = toolToggleLabel,
+                    toolToggleEnabled = toolToggleEnabled,
+                    toolRevokeEnabled = toolRevokeEnabled,
+                    toolConsentOpen = toolConsent != null,
+                    toolConsentText = toolConsentText,
+                    settingsVisible = settingsVisible,
+                    providerText = providerText,
+                    modelText = modelText,
+                    baseUrlText = baseUrlText,
+                    fingerprintText = fingerprintText,
+                    apiKeyText = apiKeyText,
+                    saving = saving,
+                    settingsStatus = settingsStatus,
+                    onBack = { finish() },
+                    onInput = { inputText = it },
+                    onRun = { onRunClicked() },
+                    onCancel = { onCancelClicked() },
+                    onToggleTool = { onToggleToolClicked() },
+                    onRevokeTool = { onRevokeToolClicked() },
+                    onNativeTools = { startActivity(Intent(this@LocalTaskActivity, NativeToolsActivity::class.java)) },
+                    onToggleSettings = { onToggleSettings() },
+                    onProvider = { providerText = it },
+                    onModel = { modelText = it },
+                    onBaseUrl = { baseUrlText = it },
+                    onFingerprint = { fingerprintText = it },
+                    onApiKey = { apiKeyText = it },
+                    onSaveSettings = { onSaveSettingsClicked() },
+                    onPolicy = { PolicyManagement.openScreen(this@LocalTaskActivity) },
+                    onToolConsent = {
+                        val consent = toolConsent
+                        toolConsent = null
+                        toolConsentText = ""
+                        if (consent != null) {
+                            LocalDeviceToolSwitch.allow(consent)
+                            renderTool()
+                        }
+                    },
+                    onToolConsentDismiss = {
+                        toolConsent = null
+                        toolConsentText = ""
+                    },
+                )
+            }
+        }
         render()
         refreshModelState(fillEditor = true)
     }
@@ -112,8 +234,7 @@ class LocalTaskActivity : Activity() {
         controlObserver = NodeConnectionService.observe { state ->
             val target = weak.get() ?: return@observe
             if (target.isFinishing || target.isDestroyed) return@observe
-            if (!target::controlLabel.isInitialized) return@observe
-            target.controlLabel.text = LocalTaskStatusText.controlPlane(state)
+            target.controlState = state
         }
         val network = object : ConnectivityManager.NetworkCallback() {
             override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) = refresh()
@@ -157,187 +278,15 @@ class LocalTaskActivity : Activity() {
         runCatching { observer.close() }
     }
 
-    // ----------------------------------------------------------------- ui
-
-    private fun buildUi() {
-        val padding = dp(20)
-        column = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(padding, padding, padding, padding)
-        }
-        setContentView(ScrollView(this).apply {
-            isFillViewport = true
-            addView(column)
-        })
-
-        column.addView(TextView(this).apply {
-            text = "本地任务"
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f)
-            setPadding(0, 0, 0, dp(8))
-        })
-        column.addView(TextView(this).apply {
-            text = LocalTaskStatusText.RETENTION_NOTE
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-            setPadding(0, 0, 0, dp(12))
-        })
-
-        networkLabel = addLabel("手机网络：检查中…")
-        controlLabel = addLabel(LocalTaskStatusText.controlPlane(NodeConnectionService.snapshot()))
-        modelLabel = addLabel("模型：检查中…")
-
-        inputField = EditText(this).apply {
-            hint = "要问的内容"
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
-            isSaveEnabled = false
-            minLines = 3
-            setPadding(0, dp(6), 0, dp(6))
-        }
-        column.addView(inputField)
-
-        val actions = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            setPadding(0, dp(8), 0, 0)
-        }
-        runButton = Button(this).apply {
-            text = "运行"
-            setOnClickListener { onRunClicked() }
-        }
-        cancelButton = Button(this).apply {
-            text = "取消"
-            setOnClickListener { onCancelClicked() }
-        }
-        actions.addView(runButton, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-        actions.addView(cancelButton, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-        column.addView(actions)
-
-        phaseLabel = addLabel(LocalTaskStatusText.phase(session.phase()))
-
-        addLabel("本机工具（默认关闭）：只有开启后，本次回合才会带一个只读的本机工具。")
-        toolStatus = addLabel("")
-        column.addView(TextView(this).apply {
-            text = "本机工具调用记录（只含工具名、状态、时间、简短原因和会话；不含日历内容、通知、文件或模型凭据）"
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-            setPadding(0, dp(4), 0, dp(2))
-        })
-        toolHistoryColumn = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(0, 0, 0, dp(8))
-        }
-        column.addView(toolHistoryColumn)
-        toolToggle = Button(this).apply {
-            text = "开启本机工具"
-            setOnClickListener { onToggleToolClicked() }
-        }
-        column.addView(toolToggle)
-        toolRevoke = Button(this).apply {
-            text = "撤回本机工具"
-            setOnClickListener { onRevokeToolClicked() }
-        }
-        column.addView(toolRevoke)
-        column.addView(Button(this).apply {
-            text = "本机工具设置（授权与选择）"
-            setOnClickListener { startActivity(Intent(this@LocalTaskActivity, NativeToolsActivity::class.java)) }
-        })
-        renderTool()
-
-        settingsToggle = Button(this).apply {
-            text = "模型设置"
-            setOnClickListener { onToggleSettings() }
-        }
-        column.addView(settingsToggle)
-
-        settingsColumn = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            visibility = View.GONE
-        }
-        column.addView(settingsColumn)
-
-        currentRouteLabel = TextView(this).apply {
-            text = "当前：读取中…"
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
-            setPadding(0, dp(8), 0, dp(4))
-        }
-        settingsColumn.addView(currentRouteLabel)
-        settingsColumn.addView(TextView(this).apply {
-            text = "模型设置只保存在本机，不会自动发送。已保存的 API Key 不会回显，更新时必须重新输入。"
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-            setPadding(0, dp(8), 0, dp(8))
-        })
-        providerField = addSettingsField("提供方，例如 openai-compatible")
-        modelField = addSettingsField("模型名称")
-        baseUrlField = addSettingsField("模型端点，https://…")
-        fingerprintField = addSettingsField("证书 SHA-256 指纹（可选）")
-        apiKeyField = addSettingsField("模型 API Key")
-        configureSecretField(apiKeyField)
-
-        saveButton = Button(this).apply {
-            text = "保存模型设置"
-            setOnClickListener { onSaveSettingsClicked() }
-        }
-        settingsColumn.addView(saveButton)
-        settingsStatus = TextView(this).apply {
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
-            setPadding(0, dp(8), 0, 0)
-        }
-        settingsColumn.addView(settingsStatus)
-
-        column.addView(Button(this).apply {
-            text = "会话权限"
-            setOnClickListener { PolicyManagement.openScreen(this@LocalTaskActivity) }
-        })
-        column.addView(TextView(this).apply {
-            text = "本机任务历史（保存在本机，条数有限）"
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
-            setPadding(0, dp(12), 0, dp(4))
-        })
-        historyColumn = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        column.addView(historyColumn)
-    }
-
-    private fun addLabel(text: String): TextView {
-        val label = TextView(this).apply {
-            this.text = text
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
-            setPadding(0, 0, 0, dp(6))
-        }
-        column.addView(label)
-        return label
-    }
-
-    private fun addSettingsField(hintText: String): EditText {
-        val field = EditText(this).apply {
-            hint = hintText
-            setSingleLine(true)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
-            inputType = InputType.TYPE_CLASS_TEXT
-            setPadding(0, dp(6), 0, dp(6))
-        }
-        settingsColumn.addView(field)
-        return field
-    }
-
-    /** Uses the normal password field without storing its contents in a saved bundle. */
-    private fun configureSecretField(field: EditText) {
-        field.inputType = InputType.TYPE_CLASS_TEXT or
-            InputType.TYPE_TEXT_VARIATION_PASSWORD or
-            InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
-        field.transformationMethod = PasswordTransformationMethod.getInstance()
-        field.isSaveEnabled = false
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            field.importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS
-        }
-    }
-
     // ------------------------------------------------------------- actions
 
     /** The explicit run action of the user. Nothing runs without this tap. */
     private fun onRunClicked() {
-        val typed = inputField.text?.toString().orEmpty()
+        val typed = inputText
         val start = launcher.start(runner, typed)
         val refusal = LocalTaskStatusText.refusal(start)
         render()
-        if (refusal != null) phaseLabel.text = refusal
+        if (refusal != null) phaseText = refusal
     }
 
     /** The explicit cancel action of the user. */
@@ -353,23 +302,16 @@ class LocalTaskActivity : Activity() {
             renderTool()
             return
         }
-        val current=runCatching{superagent.android.worker.AndroidWorkerModelStore(this).readMeta()}.getOrNull()
-        val calendar=superagent.android.nativecapability.NativeCapabilityStore(this).selectedCalendarId
-        if(current==null||calendar<=0||!superagent.android.nativecapability.DeviceCalendarStore(this).hasReadPermission()){
-            toolStatus.text="请选择已授权的日历并配置模型，再允许本次读取。";return
+        val current = runCatching { superagent.android.worker.AndroidWorkerModelStore(this).readMeta() }.getOrNull()
+        val calendar = superagent.android.nativecapability.NativeCapabilityStore(this).selectedCalendarId
+        if (current == null || calendar <= 0 || !superagent.android.nativecapability.DeviceCalendarStore(this).hasReadPermission()) {
+            toolStatusText = "请选择已授权的日历并配置模型，再允许本次读取。"
+            return
         }
-        val binding=LocalDeviceToolSwitch.Binding(calendar,current)
-        val dialog = AlertDialog.Builder(this)
-            .setTitle("允许下一次任务读取日历")
-            .setMessage("下一次任务可以读取日历 #$calendar。事件标题和时间将提供给 ${current.provider}/${current.model}，端点 ${current.baseUrl}。")
-            .setNegativeButton("取消", null)
-            .setPositiveButton("允许本次") { _, _ ->
-                LocalDeviceToolSwitch.allow(binding)
-                renderTool()
-            }
-            .create()
-        if (BuildConfig.PROTECT_SENSITIVE_WINDOWS) dialog.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
-        dialog.show()
+        val binding = LocalDeviceToolSwitch.Binding(calendar, current)
+        toolConsentText =
+            "下一次任务可以读取日历 #$calendar。事件标题和时间将提供给 ${current.provider}/${current.model}，端点 ${current.baseUrl}。"
+        toolConsent = binding
     }
 
     /**
@@ -394,7 +336,6 @@ class LocalTaskActivity : Activity() {
      * in and never takes the focus.
      */
     private fun renderTool() {
-        if (!this::toolStatus.isInitialized) return
         val records = LocalDeviceToolLedgers.device.snapshot()
         val newest = records.lastOrNull()
         val record = if (newest == null) {
@@ -403,53 +344,33 @@ class LocalTaskActivity : Activity() {
             "最近一次：${newest.toolName} · ${LocalDeviceToolStatusText.status(newest.status)}" +
                 (if (newest.reason.isEmpty()) "" else " · ${newest.reason}")
         }
-        toolStatus.text = "本机工具：${if (LocalDeviceToolSwitch.enabled) "已开启" else "已关闭"} · $record"
-        toolToggle.text = if (LocalDeviceToolSwitch.enabled) "关闭本机工具" else "开启本机工具"
-        toolToggle.isEnabled = !session.isRunning()
-        toolRevoke.isEnabled = LocalDeviceToolSwitch.enabled || LocalDeviceToolSwitch.attached
-        renderToolHistory(records)
-    }
-
-    /** Shows the calls of the local device tool, the newest first, or says that there are none. */
-    private fun renderToolHistory(records: List<LocalDeviceToolRecord>) {
-        if (!this::toolHistoryColumn.isInitialized) return
-        toolHistoryColumn.removeAllViews()
-        if (records.isEmpty()) {
-            toolHistoryColumn.addView(TextView(this).apply {
-                text = "暂无记录"
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-            })
-            return
-        }
-        // The newest call is the first one the person reads.
-        records.asReversed().take(MAX_TOOL_RECORDS).forEach { record ->
-            toolHistoryColumn.addView(TextView(this).apply {
-                val reason = if (record.reason.isEmpty()) "" else " · ${record.reason}"
-                text = "· ${LocalDeviceToolStatusText.time(record.atMillis)} · ${record.toolName} · " +
-                    "${LocalDeviceToolStatusText.status(record.status)}$reason · 会话 ${shortSession(record.sessionId)}"
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-                setPadding(0, dp(2), 0, dp(2))
-            })
-        }
-    }
-
-    /** The session of a record in a short form, so a long name never fills the line. */
-    private fun shortSession(sessionId: String): String {
-        if (sessionId.isEmpty()) return "（未绑定）"
-        return if (sessionId.length <= MAX_SESSION_PREVIEW) sessionId else sessionId.take(MAX_SESSION_PREVIEW) + "…"
+        toolEnabled = LocalDeviceToolSwitch.enabled
+        // The section already says whether the tool is on, and the ledger below already says when
+        // nothing was called, so this line only carries the newest call.
+        toolStatusText = if (newest == null) "" else record
+        toolToggleLabel = if (LocalDeviceToolSwitch.enabled) "关闭本机工具" else "开启本机工具"
+        toolToggleEnabled = !session.isRunning()
+        toolRevokeEnabled = LocalDeviceToolSwitch.enabled || LocalDeviceToolSwitch.attached
+        toolRecords = records
     }
 
     private fun onToggleSettings() {
         settingsVisible = !settingsVisible
-        settingsColumn.visibility = if (settingsVisible) View.VISIBLE else View.GONE
-        settingsToggle.text = if (settingsVisible) "收起模型设置" else "模型设置"
         // The settings carry a secret field, so the release build protects the window from a
-        // screenshot while they are open. The debug build never sets the flag.
+        // screenshot while they are open. The debug build never sets the flag. Closing the panel
+        // no longer takes the protection away: the page also carries the local task history and
+        // the tool records, so the window stays protected for as long as the page is up.
         if (BuildConfig.PROTECT_SENSITIVE_WINDOWS) {
-            if (settingsVisible) {
-                window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+            window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        }
+        // Compose has no switch for the autofill service that belongs to a single field, so the
+        // window is excluded while the panel with the secret is open. The secret is only on the
+        // screen while it is open.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            window.decorView.importantForAutofill = if (settingsVisible) {
+                View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS
             } else {
-                window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                View.IMPORTANT_FOR_AUTOFILL_AUTO
             }
         }
     }
@@ -463,16 +384,14 @@ class LocalTaskActivity : Activity() {
     private fun onSaveSettingsClicked() {
         if (saving) return
         val draft = LocalTaskModelDraft(
-            provider = providerField.text?.toString().orEmpty(),
-            model = modelField.text?.toString().orEmpty(),
-            baseUrl = baseUrlField.text?.toString().orEmpty(),
-            fingerprint = fingerprintField.text?.toString().orEmpty(),
+            provider = providerText,
+            model = modelText,
+            baseUrl = baseUrlText,
+            fingerprint = fingerprintText,
         )
-        val typedKey = apiKeyField.text?.toString().orEmpty()
+        val typedKey = apiKeyText
         saving = true
-        saveButton.isEnabled = false
-        apiKeyField.isEnabled = false
-        settingsStatus.text = "保存中…"
+        settingsStatus = "保存中…"
         ioScope.launch {
             val result = LocalTaskModelSettings.save(draft, typedKey, gateway) { baseUrl ->
                 AndroidWorkerModelRouteValidator.isControlPlane(this@LocalTaskActivity, baseUrl)
@@ -480,10 +399,8 @@ class LocalTaskActivity : Activity() {
             mainHandler.post {
                 if (isFinishing || isDestroyed) return@post
                 saving = false
-                saveButton.isEnabled = true
-                apiKeyField.isEnabled = true
-                if (result is LocalTaskModelSave.Saved) apiKeyField.setText("")
-                settingsStatus.text = when (result) {
+                if (result is LocalTaskModelSave.Saved) apiKeyText = ""
+                settingsStatus = when (result) {
                     is LocalTaskModelSave.Saved -> result.message
                     is LocalTaskModelSave.Refused -> result.message
                 }
@@ -496,40 +413,19 @@ class LocalTaskActivity : Activity() {
 
     private fun render() {
         if (isFinishing || isDestroyed) return
-        if (!this::phaseLabel.isInitialized) return
         val entries = session.snapshot()
         val running = session.isRunning()
         renderTool()
-        runButton.isEnabled = !running
-        cancelButton.isEnabled = running
-        phaseLabel.text = LocalTaskStatusText.phase(session.phase())
-        historyColumn.removeAllViews()
-        if (entries.isEmpty()) {
-            historyColumn.addView(TextView(this).apply {
-                text = "暂无记录"
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
-            })
-            return
-        }
+        taskRunning = running
+        phaseText = LocalTaskStatusText.phase(session.phase())
         // The newest run is the first one the person reads.
-        entries.asReversed().forEach { entry -> historyColumn.addView(entryView(entry)) }
-    }
-
-    private fun entryView(entry: LocalTaskEntry): TextView = TextView(this).apply {
-        val prompt = if (entry.prompt.length > MAX_PROMPT_PREVIEW) {
-            entry.prompt.take(MAX_PROMPT_PREVIEW) + "…"
-        } else {
-            entry.prompt
-        }
-        val hint = if (entry.needsModelConfiguration) "\n提示：请先在“模型设置”中保存可用的模型。" else ""
-        text = "【${LocalTaskStatusText.entryPhase(entry.phase)}】$prompt\n${entry.text}$hint"
-        setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
-        setPadding(0, dp(6), 0, dp(6))
+        historyEntries = entries.asReversed()
     }
 
     /** Reads the network of the phone. It asks the system and sends nothing. */
     private fun refreshNetworkState() {
-        networkLabel.text = LocalTaskStatusText.deviceNetwork(deviceOnline())
+        networkOnline = deviceOnline()
+        networkChecked = true
     }
 
     private fun deviceOnline(): Boolean {
@@ -551,38 +447,386 @@ class LocalTaskActivity : Activity() {
             mainHandler.post {
                 if (isFinishing || isDestroyed) return@post
                 if (state == null) {
-                    modelLabel.text = "模型：无法读取本机设置"
-                    currentRouteLabel.text = "当前：无法读取本机设置"
+                    modelRead = ModelRead.FAILED
+                    modelRouteText = "当前：无法读取本机设置"
                     return@post
                 }
-                modelLabel.text = LocalTaskStatusText.model(state, meta)
-                currentRouteLabel.text = if (meta == null) {
+                modelRead = ModelRead.READY
+                modelState = state
+                modelMeta = meta
+                modelRouteText = if (meta == null) {
                     "当前：本机没有可用的模型设置"
                 } else {
                     val pin = meta.tlsFingerprint?.let { " · 指纹 $it" }.orEmpty()
                     "当前：${meta.provider} · ${meta.model} · ${meta.baseUrl}$pin"
                 }
                 if (meta != null && fillEditor) {
-                    if (providerField.text.isNullOrEmpty()) providerField.setText(meta.provider)
-                    if (modelField.text.isNullOrEmpty()) modelField.setText(meta.model)
-                    if (baseUrlField.text.isNullOrEmpty()) baseUrlField.setText(meta.baseUrl)
-                    if (fingerprintField.text.isNullOrEmpty()) {
-                        meta.tlsFingerprint?.let { fingerprintField.setText(it) }
+                    if (providerText.isEmpty()) providerText = meta.provider
+                    if (modelText.isEmpty()) modelText = meta.model
+                    if (baseUrlText.isEmpty()) baseUrlText = meta.baseUrl
+                    if (fingerprintText.isEmpty()) {
+                        meta.tlsFingerprint?.let { fingerprintText = it }
                     }
                 }
             }
         }
     }
+}
 
-    private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
-
-    private companion object {
-        const val MAX_PROMPT_PREVIEW = 200
-
-        /** The number of the calls of the local device tool the screen shows. */
-        const val MAX_TOOL_RECORDS = 20
-
-        /** The longest session the screen shows in one line. */
-        const val MAX_SESSION_PREVIEW = 12
+/**
+ * The page of the local tasks.
+ *
+ * The network of the phone, the connection to the control plane and the reachability of the
+ * model are three different things, so they are three rows, and each of them carries a line and
+ * a word together.
+ */
+@Composable
+private fun LocalTaskPage(
+    inputText: String,
+    phaseText: String,
+    taskRunning: Boolean,
+    historyEntries: List<LocalTaskEntry>,
+    networkChecked: Boolean,
+    networkOnline: Boolean,
+    controlState: NodeServiceState,
+    modelRead: ModelRead,
+    modelState: AndroidWorkerModelState?,
+    modelMeta: AndroidWorkerModelRouteMeta?,
+    modelRouteText: String,
+    toolEnabled: Boolean,
+    toolStatusText: String,
+    toolRecords: List<LocalDeviceToolRecord>,
+    toolToggleLabel: String,
+    toolToggleEnabled: Boolean,
+    toolRevokeEnabled: Boolean,
+    toolConsentOpen: Boolean,
+    toolConsentText: String,
+    settingsVisible: Boolean,
+    providerText: String,
+    modelText: String,
+    baseUrlText: String,
+    fingerprintText: String,
+    apiKeyText: String,
+    saving: Boolean,
+    settingsStatus: String,
+    onBack: () -> Unit,
+    onInput: (String) -> Unit,
+    onRun: () -> Unit,
+    onCancel: () -> Unit,
+    onToggleTool: () -> Unit,
+    onRevokeTool: () -> Unit,
+    onNativeTools: () -> Unit,
+    onToggleSettings: () -> Unit,
+    onProvider: (String) -> Unit,
+    onModel: (String) -> Unit,
+    onBaseUrl: (String) -> Unit,
+    onFingerprint: (String) -> Unit,
+    onApiKey: (String) -> Unit,
+    onSaveSettings: () -> Unit,
+    onPolicy: () -> Unit,
+    onToolConsent: () -> Unit,
+    onToolConsentDismiss: () -> Unit,
+) {
+    val network = networkPresentation(networkChecked, networkOnline)
+    val control = controlPresentation(controlState)
+    val model = modelPresentation(modelRead, modelState, modelMeta)
+    Scaffold(
+        containerColor = MaterialTheme.colorScheme.background,
+        topBar = { TrialTopBar("本地任务", onBack) },
+    ) { padding ->
+        Column(
+            Modifier.fillMaxSize().padding(padding).verticalScroll(rememberScrollState())
+                .padding(start = 16.dp, end = 16.dp, bottom = 24.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp),
+        ) {
+            TrialNote(LocalTaskStatusText.RETENTION_NOTE)
+            Ledger {
+                LedgerRow(
+                    title = "手机网络",
+                    state = network.state,
+                    word = network.word,
+                    facts = network.facts,
+                    rule = false,
+                )
+                LedgerRow(
+                    title = "控制面",
+                    state = control.state,
+                    word = control.word,
+                    facts = control.facts,
+                )
+                LedgerRow(
+                    title = "模型",
+                    state = model.state,
+                    word = model.word,
+                    facts = model.facts,
+                )
+            }
+            TrialSection("任务", state = phaseStateOf(phaseText), word = phaseWordOf(phaseText)) {
+                OutlinedTextField(
+                    value = inputText,
+                    onValueChange = onInput,
+                    label = { Text("要问的内容") },
+                    minLines = 3,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(
+                        onClick = onRun,
+                        enabled = !taskRunning,
+                        modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+                    ) {
+                        Text("运行")
+                    }
+                    OutlinedButton(
+                        onClick = onCancel,
+                        enabled = taskRunning,
+                        modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+                    ) {
+                        Text("取消")
+                    }
+                }
+            }
+            TrialSection(
+                "本机工具",
+                state = if (toolEnabled) WorkState.Live else WorkState.Stopped,
+                word = if (toolEnabled) "已开启" else "已关闭",
+            ) {
+                TrialNote("本机工具（默认关闭）：只有开启后，本次回合才会带一个只读的本机工具。")
+                if (toolStatusText.isNotBlank()) Text(toolStatusText, style = MaterialTheme.typography.bodyMedium)
+                TrialNote("本机工具调用记录（只含工具名、状态、时间、简短原因和会话；不含日历内容、通知、文件或模型凭据）")
+                if (toolRecords.isEmpty()) {
+                    TrialNote("暂无记录")
+                } else {
+                    Ledger {
+                        toolRecords.asReversed().take(MAX_TOOL_RECORDS).forEachIndexed { index, record ->
+                            LedgerRow(
+                                title = record.toolName,
+                                state = toolRecordState(record.status),
+                                word = LocalDeviceToolStatusText.status(record.status),
+                                facts = listOfNotNull(
+                                    LocalDeviceToolStatusText.time(record.atMillis),
+                                    if (record.reason.isEmpty()) null else record.reason,
+                                    "会话 ${shortSession(record.sessionId)}",
+                                ),
+                                rule = index > 0,
+                            )
+                        }
+                    }
+                }
+                // A switch, not the page's main action: running the task stays the one filled button.
+                OutlinedButton(
+                    onClick = onToggleTool,
+                    enabled = toolToggleEnabled,
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                ) {
+                    Text(toolToggleLabel)
+                }
+                OutlinedButton(
+                    onClick = onRevokeTool,
+                    enabled = toolRevokeEnabled,
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                ) {
+                    Text("撤回本机工具")
+                }
+                OutlinedButton(
+                    onClick = onNativeTools,
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                ) {
+                    Text("本机工具设置（授权与选择）")
+                }
+            }
+            FilledTonalButton(
+                onClick = onToggleSettings,
+                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+            ) {
+                Text(if (settingsVisible) "收起模型设置" else "模型设置")
+            }
+            if (settingsVisible) {
+                TrialSection("模型设置") {
+                    Text(modelRouteText, style = MaterialTheme.typography.bodyMedium)
+                    TrialNote("模型设置只保存在本机，不会自动发送。已保存的 API Key 不会回显，更新时必须重新输入。")
+                    OutlinedTextField(
+                        value = providerText,
+                        onValueChange = onProvider,
+                        label = { Text("提供方，例如 openai-compatible") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    OutlinedTextField(
+                        value = modelText,
+                        onValueChange = onModel,
+                        label = { Text("模型名称") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    OutlinedTextField(
+                        value = baseUrlText,
+                        onValueChange = onBaseUrl,
+                        label = { Text("模型端点，https://…") },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    OutlinedTextField(
+                        value = fingerprintText,
+                        onValueChange = onFingerprint,
+                        label = { Text("证书 SHA-256 指纹（可选）") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    OutlinedTextField(
+                        value = apiKeyText,
+                        onValueChange = onApiKey,
+                        label = { Text("模型 API Key") },
+                        singleLine = true,
+                        enabled = !saving,
+                        visualTransformation = PasswordVisualTransformation(),
+                        keyboardOptions = KeyboardOptions(
+                            keyboardType = KeyboardType.Password,
+                            autoCorrectEnabled = false,
+                        ),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Button(
+                        onClick = onSaveSettings,
+                        enabled = !saving,
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                    ) {
+                        Text("保存模型设置")
+                    }
+                    Text(settingsStatus, style = MaterialTheme.typography.bodyMedium)
+                }
+            }
+            FilledTonalButton(
+                onClick = onPolicy,
+                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+            ) {
+                Text("会话权限")
+            }
+            TrialSection("本机任务历史（保存在本机，条数有限）") {
+                if (historyEntries.isEmpty()) {
+                    TrialNote("暂无记录")
+                } else {
+                    Ledger {
+                        historyEntries.forEachIndexed { index, entry ->
+                            LedgerRow(
+                                title = promptOf(entry),
+                                state = phaseStateOfEntry(entry.phase),
+                                word = LocalTaskStatusText.entryPhase(entry.phase),
+                                facts = listOfNotNull(entry.text),
+                                rule = index > 0,
+                            )
+                            if (entry.needsModelConfiguration) {
+                                TrialAlarm("提示：请先在“模型设置”中保存可用的模型。")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (toolConsentOpen) {
+        TrialSheet(
+            title = "允许下一次任务读取日历",
+            dismiss = onToolConsentDismiss,
+            actionLabel = "允许本次",
+            action = onToolConsent,
+        ) {
+            Text(toolConsentText)
+        }
     }
 }
+
+/** The prompt of one entry of the history, cut so a long question never fills the line. */
+private fun promptOf(entry: LocalTaskEntry): String =
+    if (entry.prompt.length > MAX_PROMPT_PREVIEW) {
+        entry.prompt.take(MAX_PROMPT_PREVIEW) + "…"
+    } else {
+        entry.prompt
+    }
+
+/** The session of a record in a short form, so a long name never fills the line. */
+private fun shortSession(sessionId: String): String {
+    if (sessionId.isEmpty()) return "（未绑定）"
+    return if (sessionId.length <= MAX_SESSION_PREVIEW) sessionId else sessionId.take(MAX_SESSION_PREVIEW) + "…"
+}
+
+/** The line and the word of the network of the phone. */
+private fun networkPresentation(
+    checked: Boolean,
+    online: Boolean,
+): PageState {
+    if (!checked) return PageState(WorkState.Waiting, "检查中…", emptyList())
+    if (online) return PageState(WorkState.Live, "已联网", emptyList())
+    return PageState(WorkState.Flag, "未联网", listOf("模型端点可能不可达"))
+}
+
+/** The line and the word of the connection to the control plane. */
+private fun controlPresentation(state: NodeServiceState): PageState = when {
+    !state.running -> PageState(WorkState.Stopped, "未连接", listOf("不影响本地任务"))
+    state.status == NodeStatusText.CONNECTED ->
+        PageState(WorkState.Live, "已连接", listOf("本地任务仍独立运行"))
+    state.status == NodeStatusText.RECONNECTING ->
+        PageState(WorkState.Waiting, "暂时不可达，正在重连", emptyList())
+    else -> PageState(WorkState.Unconfirmed, "连接尚未确认", emptyList())
+}
+
+/** The line and the word of the model that is configured on this device. */
+private fun modelPresentation(
+    read: ModelRead,
+    state: AndroidWorkerModelState?,
+    meta: AndroidWorkerModelRouteMeta?,
+): PageState = when {
+    read == ModelRead.LOADING -> PageState(WorkState.Waiting, "检查中…", emptyList())
+    read == ModelRead.FAILED -> PageState(WorkState.Flag, "无法读取本机设置", emptyList())
+    state == null -> PageState(WorkState.Unconfirmed, "待核对", emptyList())
+    state is AndroidWorkerModelState.Absent ->
+        PageState(WorkState.Flag, "尚未配置", listOf("请先在“模型设置”中保存"))
+    state is AndroidWorkerModelState.Unreadable ->
+        PageState(WorkState.Flag, "本机保存的设置无法解密", listOf("请重新填写并保存"))
+    else -> if (meta == null) {
+        PageState(WorkState.Live, "已配置", emptyList())
+    } else {
+        PageState(WorkState.Live, "已配置", listOf("是否可达以运行结果为准"))
+    }
+}
+
+/** The line of the state of the newest run. */
+private fun phaseStateOf(text: String): WorkState = when (text) {
+    "状态：运行中…" -> WorkState.Live
+    "状态：已完成" -> WorkState.Live
+    "状态：失败" -> WorkState.Flag
+    "状态：已取消" -> WorkState.Stopped
+    "状态：上次运行被中断" -> WorkState.Unconfirmed
+    "状态：尚未运行" -> WorkState.Stopped
+    else -> WorkState.Flag
+}
+
+/** The word of the state of the newest run, without the prefix the block already carries. */
+private fun phaseWordOf(text: String): String =
+    if (text.startsWith("状态：")) text.removePrefix("状态：") else text
+
+/** The line of one entry of the history of the runs. */
+private fun phaseStateOfEntry(phase: LocalTaskPhase): WorkState = when (phase) {
+    LocalTaskPhase.IDLE -> WorkState.Stopped
+    LocalTaskPhase.RUNNING -> WorkState.Live
+    LocalTaskPhase.SUCCEEDED -> WorkState.Live
+    LocalTaskPhase.FAILED -> WorkState.Flag
+    LocalTaskPhase.CANCELLED -> WorkState.Stopped
+    LocalTaskPhase.INTERRUPTED -> WorkState.Unconfirmed
+}
+
+/** The line of one call of the local device tool. */
+private fun toolRecordState(status: String): WorkState = when (status) {
+    LocalDeviceToolStatus.OK -> WorkState.Live
+    LocalDeviceToolStatus.REFUSED -> WorkState.Flag
+    LocalDeviceToolStatus.FAILED -> WorkState.Flag
+    else -> WorkState.Unconfirmed
+}
+
+/** A state of the page: the line, the word and the facts beside it. */
+private data class PageState(
+    val state: WorkState,
+    val word: String,
+    val facts: List<String>,
+)

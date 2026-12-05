@@ -1,14 +1,14 @@
-<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
     <application>
+        <!--
+            The debug build exists for screenshots, so its entry says so: it is never confused
+            with the app the person actually uses.
+        -->
         <activity
-            android:name=".debug.LocalTaskDebugActivity"
-            android:enabled="${showStandardLaunchers}"
-            android:exported="true">
-            <intent-filter>
-                <action android:name="android.intent.action.MAIN" />
-                <category android:name="android.intent.category.LAUNCHER" />
-            </intent-filter>
-        </activity>
+            android:name=".phone.PhoneTaskActivity"
+            android:label="Superagent 任务（调试）"
+            tools:replace="android:label" />
 
         <!--
             The user entry of the acceptance of a node without a USB cable.

@@ -13,8 +13,12 @@ import java.util.Date
 import java.util.UUID
 import java.util.concurrent.Executors
 import superagent.android.memory.candidate.MemoryInstallationStore
+import superagent.android.nativecapability.NativeToolsActivity
 import superagent.android.nativecapability.TrialSourcesActivity
+import superagent.android.nativeschedule.LocalReminderActivity
 import superagent.android.node.*
+import superagent.android.phoneuse.PhoneUseControlActivity
+import superagent.android.policy.PolicyManagementActivity
 
 /** Private foreground task UI. Launcher parameters never supply data, approve a prompt, or start a transfer. */
 class PhoneTaskActivity : TrialActivity() {
@@ -26,7 +30,10 @@ class PhoneTaskActivity : TrialActivity() {
     @Volatile private var visible=false
     private var epoch=0
     private var busy by mutableStateOf(false)
-    @Volatile private var page = "home"
+    private val pageState = mutableStateOf(TrialPage.Tasks)
+    private var page: TrialPage
+        get() = pageState.value
+        set(value) { pageState.value = value }
     @Volatile private var current = ""
     private var screenId by mutableStateOf<String?>(null)
     private var status by mutableStateOf("")
@@ -37,6 +44,7 @@ class PhoneTaskActivity : TrialActivity() {
     private var notificationStatus by mutableStateOf("")
     private var calendarStatus by mutableStateOf("")
     private var pairingStatus by mutableStateOf("未配对")
+    private var pairingState by mutableStateOf(WorkState.Unconfirmed)
     private var recent by mutableStateOf(emptyList<TrialRecent>())
     private var selectedTitles by mutableStateOf(emptySet<String>())
     private var live by mutableStateOf<JsonObject?>(null)
@@ -46,7 +54,8 @@ class PhoneTaskActivity : TrialActivity() {
     private val replies = mutableStateMapOf<String, String>()
     private fun say(s: String) { status = s }
     private fun time(t:Long)=DateFormat.getDateTimeInstance(DateFormat.SHORT,DateFormat.SHORT).format(Date(t))
-    private fun envelope()=NodeCredentialStore(this).read()?:error("先在节点连接页保存配对凭据。")
+    private fun clock(t:Long)=DateFormat.getTimeInstance(DateFormat.SHORT).format(Date(t))
+    private fun envelope()=NodeCredentialStore(this).read()?:error("先在「配对 Windows」连接电脑。")
     private fun installation()=MemoryInstallationStore.open(this).read()?:error("先在「安装公钥登记」生成并登记安装公钥。")
     private fun identity(n:NodeEnrollment)=listOf(n.nodeId,n.endpoint.trimEnd('/'),n.tlsFingerprint.orEmpty(),installation().installationId,installation().keyId).joinToString("\n")
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -59,19 +68,25 @@ class PhoneTaskActivity : TrialActivity() {
             override fun handleOnBackPressed() {
                 when {
                     modal != null -> modal = null
-                    page == "detail" -> home()
+                    page != TrialPage.Tasks -> home()
                     else -> finish()
                 }
             }
         })
         setContent {
             TrialTheme {
+                val id = screenId
+                val phaseKey = live?.string("phase")?.takeIf { it.isNotBlank() }
+                    ?: id?.let { prefs.getString("phaseKey:$it", "") }.orEmpty()
+                val (phaseState, phaseWord) = trialPhaseState(phaseKey)
                 PhoneTrialScreen(
-                    id = screenId,
-                    title = screenId?.let { taskLabel(it) },
-                    scope = screenId?.let { prefs.getString("source:$it", "未记录来源范围") },
+                    page = page,
+                    id = id,
+                    title = id?.let { taskLabel(it) },
+                    scope = id?.let { prefs.getString("source:$it", "未记录来源范围") },
                     recent = recent,
                     route = pairingStatus,
+                    routeState = pairingState,
                     noticeStatus = notificationStatus,
                     calendarStatus = calendarStatus,
                     status = status,
@@ -83,6 +98,10 @@ class PhoneTaskActivity : TrialActivity() {
                     selectedTitles = selectedTitles.size,
                     modal = modal,
                     live = live,
+                    fields = id?.let(::fieldsOf).orEmpty(),
+                    scans = id?.let(::scansOf).orEmpty(),
+                    phase = phaseState,
+                    phaseWord = phaseWord,
                     followup = followup,
                     shareCounts = shareCounts,
                     replies = replies,
@@ -101,9 +120,17 @@ class PhoneTaskActivity : TrialActivity() {
                         },
                         preview = { if (useNotifications || useCalendar) prepare() else prepareRouter() },
                         sources = { go(TrialSourcesActivity::class.java) },
-                        setup = { go(NodeConnectionActivity::class.java) },
                         installation = { go(superagent.android.local.intent.WorkIntentActivity::class.java) },
-                        open = { detail(it) }, home = ::home, refresh = ::read,
+                        policy = { go(PolicyManagementActivity::class.java) },
+                        reminder = { go(LocalReminderActivity::class.java) },
+                        phoneUse = { go(PhoneUseControlActivity::class.java) },
+                        setup = { go(PhonePairActivity::class.java) },
+                        tools = { go(NativeToolsActivity::class.java) },
+                        memory = { startPage(TrialPage.Memory) },
+                        open = { detail(it) }, home = ::home,
+                        newTask = { startPage(TrialPage.NewTask); say("") },
+                        settings = { startPage(TrialPage.Settings); say("") },
+                        refresh = ::read,
                         dismiss = { modal = null },
                         followup = { followup = it }, shareCounts = { shareCounts = it }, forward = ::forward,
                         reply = { key, text -> replies[key] = text },
@@ -118,13 +145,13 @@ class PhoneTaskActivity : TrialActivity() {
 
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
-        if (page == "detail" && current.isNotBlank()) outState.putString("task", current)
+        if (page == TrialPage.Detail && current.isNotBlank()) outState.putString("task", current)
     }
 
     override fun onResume() {
         super.onResume()
         visible = true
-        if (page == "home") updateChrome() else if (page == "detail") read()
+        if (page == TrialPage.Detail) read() else updateChrome()
     }
 
     override fun onPause() {
@@ -147,7 +174,7 @@ class PhoneTaskActivity : TrialActivity() {
         if (!busy) startActivity(Intent(this, target))
     }
 
-    private fun startPage(key: String) {
+    private fun startPage(key: TrialPage) {
         wireInUse.get()?.cancel()
         page = key
         epoch++
@@ -161,14 +188,64 @@ class PhoneTaskActivity : TrialActivity() {
     private fun updateChrome() {
         notificationStatus = sources.notificationStatus()
         calendarStatus = sources.calendarStatus()
-        pairingStatus = runCatching {
-            if (NodeCredentialStore(this).readMeta() != null) "Windows 配对已保存" else "Windows 未配对"
-        }.getOrDefault("Windows 配对配置无效")
-        recent = ids().map { TrialRecent(it, taskLabel(it), prefs.getString("phase:$it", "").orEmpty()) }
+        val paired = runCatching { NodeCredentialStore(this).readMeta() != null }
+        pairingStatus = paired.fold(
+            onSuccess = { if (it) "Windows 配对已保存" else "Windows 未配对" },
+            onFailure = { "Windows 配对配置无效" },
+        )
+        pairingState = paired.fold(
+            onSuccess = { if (it) WorkState.Live else WorkState.Flag },
+            onFailure = { WorkState.Unconfirmed },
+        )
+        recent = ids().map { id ->
+            val key = prefs.getString("phaseKey:$id", "").orEmpty()
+            val (state, word) = trialPhaseState(key)
+            val checked = prefs.getLong("checked:$id", 0)
+            TrialRecent(id, taskLabel(id), trialPhaseLabel(key), state, word, if (checked == 0L) "" else time(checked))
+        }
+    }
+
+    /** The slip's fields: what the phone itself recorded about this task. */
+    private fun fieldsOf(id: String): List<SlipField> {
+        val created = prefs.getLong("created:$id", 0)
+        val checked = prefs.getLong("checked:$id", 0)
+        return listOf(
+            SlipField("单号", id.take(8)),
+            SlipField("记录时间", if (created == 0L) "未记录" else time(created)),
+            SlipField("上次核对", if (checked == 0L) "尚未核对" else time(checked)),
+        )
+    }
+
+    /** The slip's scans: what happened, in the order the phone learned it. Nothing here is invented. */
+    private fun scansOf(id: String): List<SlipScan> {
+        val scans = mutableListOf<SlipScan>()
+        val created = prefs.getLong("created:$id", 0)
+        val checked = prefs.getLong("checked:$id", 0)
+        val key = prefs.getString("phaseKey:$id", "").orEmpty()
+        val (state, _) = trialPhaseState(key)
+        if (created > 0) scans += SlipScan(clock(created), "本机已记录任务编号")
+        if (checked > 0) scans += SlipScan(
+            clock(checked),
+            trialPhaseLabel(key),
+            when (state) {
+                WorkState.Flag -> ScanTone.Flag
+                WorkState.Live -> ScanTone.Current
+                else -> ScanTone.Plain
+            },
+        )
+        val view = live
+        if (view != null) {
+            val windows = listOf("routerState", "project", "ticket").map(view::string).filter(String::isNotBlank).joinToString(" / ")
+            if (windows.isNotBlank()) scans += SlipScan("当前", "Windows · $windows")
+            if (view["workFinished"]?.jsonPrimitive?.booleanOrNull == true) {
+                scans += SlipScan("当前", "主控已记录工单结束；以报告和实际状态为准。")
+            }
+        }
+        return scans
     }
 
     private fun home() {
-        startPage("home")
+        startPage(TrialPage.Tasks)
         current = ""
         screenId = null
         live = null
@@ -209,7 +286,7 @@ class PhoneTaskActivity : TrialActivity() {
             if (visible && epoch == whenShown && !busy) act()
         }
     }
-    private fun checkLan(n:NodeEnrollment):Boolean {
+    private fun checkLan(n:NodeEnrollment):Boolean{
         if(!PhoneLanAccess.missing(this,n.endpoint))return true
         say("直连局域网需要系统本地网络权限；授权后请重新预览或刷新。")
         PhoneLanAccess.request(this);return false
@@ -258,7 +335,8 @@ class PhoneTaskActivity : TrialActivity() {
         val all=(listOf(id)+ids()).distinct()
         val edit=prefs.edit().putString("ids",all.take(32).joinToString(",")).putString("label:$id",q.take(24))
             .putString("owner:$id",binding).putString("target:$id",target).putString("source:$id",scope).remove("draft")
-        for(old in all.drop(32))for(field in listOf("label","owner","target","source","checked","phase"))edit.remove("$field:$old")
+            .putLong("created:$id",System.currentTimeMillis())
+        for(old in all.drop(32))for(field in listOf("label","owner","target","source","checked","phase","phaseKey","created"))edit.remove("$field:$old")
         if (!edit.commit()) return false
         draft = ""
         useNotifications = false
@@ -294,7 +372,7 @@ class PhoneTaskActivity : TrialActivity() {
                     using(nowNode){wire->
                         require(wire.policy()==v.target){"目标变化，未发送。"}
                         require(sources.capture(takeN,takeC,v.at,h,titles)==v.facts){"授权或记录变化，未发送；请重新预览。"}
-                        require(visible && page=="detail" && current==id){"页面已经离开，不外发。"}
+                        require(visible && page==TrialPage.Detail && current==id){"页面已经离开，不外发。"}
                         wire.call(installation(),id,"submit",v.at,buildJsonObject{
                           put("target",v.target);put("question",q);put("facts",v.facts);put("until",v.at+180000)
                         })
@@ -317,7 +395,7 @@ class PhoneTaskActivity : TrialActivity() {
     }
     private fun detail(id: String, refresh: Boolean = true) {
         if (id !in ids()) return
-        startPage("detail")
+        startPage(TrialPage.Detail)
         current = id
         screenId = id
         live = null
@@ -409,7 +487,7 @@ class PhoneTaskActivity : TrialActivity() {
         val phase = j.string("phase")
         val word = trialPhaseLabel(phase)
         val now = System.currentTimeMillis()
-        prefs.edit().putLong("checked:$current", now).putString("phase:$current", word).apply()
+        prefs.edit().putLong("checked:$current", now).putString("phase:$current", word).putString("phaseKey:$current", phase).apply()
         say("最近核对：" + time(now) + "\n" + word + j.string("note").let { if (it.isBlank()) "" else "\n$it" })
         ui.removeCallbacksAndMessages(null)
         if (phase in setOf("reading", "router", "forwarding") && visible) scheduleRefresh(epoch)
@@ -417,7 +495,7 @@ class PhoneTaskActivity : TrialActivity() {
 
     private fun scheduleRefresh(token: Int) {
         ui.postDelayed({
-            if (visible && epoch == token && page == "detail") {
+            if (visible && epoch == token && page == TrialPage.Detail) {
                 if (!busy && modal == null && followup.isBlank() && replies.values.none { it.isNotBlank() }) read()
                 else scheduleRefresh(token)
             }

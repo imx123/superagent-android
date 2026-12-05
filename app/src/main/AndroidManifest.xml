@@ -48,6 +48,8 @@
             android:excludeFromRecents="true" android:windowSoftInputMode="adjustResize">
             <intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter>
         </activity>
+        <activity android:name=".phone.PhonePairActivity" android:exported="false"
+            android:excludeFromRecents="true" android:label="配对 Windows" android:windowSoftInputMode="adjustResize" />
         <activity
             android:name=".node.NodeConnectionActivity"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden"
@@ -56,18 +58,6 @@
             android:label="节点连接"
             android:launchMode="singleTop"
             android:windowSoftInputMode="adjustResize" />
-
-        <activity-alias
-            android:name=".node.NodeConnectionLauncher"
-            android:enabled="${showStandardLaunchers}"
-            android:exported="true"
-            android:label="节点连接"
-            android:targetActivity=".node.NodeConnectionActivity">
-            <intent-filter>
-                <action android:name="android.intent.action.MAIN" />
-                <category android:name="android.intent.category.LAUNCHER" />
-            </intent-filter>
-        </activity-alias>
 
         <!--
             The private screen of the policy of this device. It is not exported and it takes no
@@ -164,6 +154,24 @@
 
         <activity
             android:name=".nativecapability.NotificationAppPickerActivity"
+            android:excludeFromRecents="true"
+            android:exported="false"
+            android:windowSoftInputMode="adjustResize" />
+
+        <activity
+            android:name=".nativecapability.CalendarPickerActivity"
+            android:excludeFromRecents="true"
+            android:exported="false"
+            android:windowSoftInputMode="adjustResize" />
+
+        <activity
+            android:name=".nativecapability.HostAppPickerActivity"
+            android:excludeFromRecents="true"
+            android:exported="false"
+            android:windowSoftInputMode="adjustResize" />
+
+        <activity
+            android:name=".nativecapability.HostLinkPickerActivity"
             android:excludeFromRecents="true"
             android:exported="false"
             android:windowSoftInputMode="adjustResize" />

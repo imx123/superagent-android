@@ -57,6 +57,7 @@ internal data class MemoryInstallation(
  * values of the installation and nothing else.
  */
 internal class MemoryInstallationStore(private val file: File) {
+    fun hasRecord(): Boolean = file.exists()
 
     /** The installation of this device, or null when there is none yet. */
     fun read(): MemoryInstallation? {
@@ -137,6 +138,13 @@ internal class MemoryInstallationManager(
      * public material of it is written to the disk right away, so the registration material
      * of this device is the same after a restart of the app.
      */
+    fun forPairing(): MemoryInstallation = synchronized(pairingLock) {
+        store.read()?.let { return@synchronized it }
+        // Corrupt or missing metadata must never silently rotate a previous installation key.
+        if (store.hasRecord() || signer.hasKey()) throw MemoryInstallationException("installation_changed")
+        create(newInstallationId(), replaceKey = false)
+    }
+
     fun current(): MemoryInstallation {
         val stored = store.read()
         if (stored != null) return stored
@@ -185,6 +193,8 @@ internal class MemoryInstallationManager(
     private fun newInstallationId(): String = "install-" + UUID.randomUUID().toString()
 
     companion object {
+        private val pairingLock = Any()
+
         /** Opens the manager of the installation of this app. */
         fun open(context: Context): MemoryInstallationManager = MemoryInstallationManager(
             store = MemoryInstallationStore.open(context),

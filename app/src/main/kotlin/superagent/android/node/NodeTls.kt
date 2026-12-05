@@ -14,6 +14,12 @@ import javax.net.ssl.X509TrustManager
  * still verified by the HTTP stack, and a pinned deployment is never a trust-all deployment.
  */
 internal object NodeTls {
+    /** A wrong/expired pin, untrusted chain or hostname mismatch is not an ordinary outage. */
+    fun trustFailure(error: Throwable): Boolean =
+        generateSequence(error) { it.cause }.take(12).any {
+            it is java.security.cert.CertificateException || it is javax.net.ssl.SSLPeerUnverifiedException
+        }
+
     private const val SHA_256_HEX_LENGTH = 64
     private const val SHA_256_PREFIX = "sha256/"
     private const val SHA_256_DASHED_PREFIX = "sha-256/"

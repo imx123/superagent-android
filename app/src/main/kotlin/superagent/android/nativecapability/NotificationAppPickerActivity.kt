@@ -2,24 +2,25 @@ package superagent.android.nativecapability
 
 import android.os.Bundle
 import androidx.activity.compose.setContent
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.safeDrawing
-import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -35,12 +36,13 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.input.ImeAction
-import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import superagent.android.phone.StateMark
 import superagent.android.phone.TrialActivity
 import superagent.android.phone.TrialTheme
+import superagent.android.phone.WorkState
 
 /** The full launcher-visible catalog stays on the device and cannot grant itself permission. */
 class NotificationAppPickerActivity : TrialActivity() {
@@ -83,6 +85,7 @@ class NotificationAppPickerActivity : TrialActivity() {
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun NotificationAppPicker(
     catalog: List<NotificationApp>?,
@@ -94,34 +97,44 @@ private fun NotificationAppPicker(
     val rows = remember(catalog, selected, search) {
         notificationAppRows(catalog.orEmpty(), selected, search)
     }
-    Surface(color = MaterialTheme.colorScheme.background) {
+    val overLimit = selected.size > 8
+    Scaffold(
+        containerColor = MaterialTheme.colorScheme.background,
+        topBar = { SourceTopBar("通知应用", onBack) },
+    ) { padding ->
         Column(
-            Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing).padding(horizontal = 20.dp),
+            Modifier.fillMaxSize().padding(padding).padding(horizontal = 16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            SourcePageHeader("通知应用", onBack)
-            Text("完整应用列表保留在本机。确认发送前，你会看到本次所选应用。",
-                style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text(
+                "完整应用列表保留在本机。确认发送前，你会看到本次所选应用。",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
             OutlinedTextField(
                 value = search,
                 onValueChange = { search = it },
                 modifier = Modifier.fillMaxWidth(),
                 label = { Text("搜索应用名或包名") },
                 singleLine = true,
-                shape = MaterialTheme.shapes.extraLarge,
+                shape = MaterialTheme.shapes.medium,
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
                 trailingIcon = {
                     if (search.isNotEmpty()) TextButton(onClick = { search = "" }) { Text("清除") }
                 },
             )
-            Text(
+            StateMark(
+                if (overLimit) WorkState.Flag else WorkState.Live,
                 if (catalog == null) "正在读取可选应用"
+                else if (overLimit) "已选 ${selected.size} 个，超过每次 8 个的上限"
                 else "已选 ${selected.size} 个 · ${rows.size} 个结果",
-                style = MaterialTheme.typography.labelLarge,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
-            if (selected.size > 8) {
-                Text("每次发送最多 8 个 App，请先取消多余的选择。", color = MaterialTheme.colorScheme.error)
+            if (overLimit) {
+                Text(
+                    "每次发送最多 8 个 App，请先取消多余的选择。",
+                    color = MaterialTheme.colorScheme.error,
+                    style = MaterialTheme.typography.bodyMedium,
+                )
             }
             if (catalog == null) {
                 CircularProgressIndicator(Modifier.align(Alignment.CenterHorizontally))
@@ -130,8 +143,9 @@ private fun NotificationAppPicker(
             } else {
                 Surface(
                     modifier = Modifier.fillMaxWidth().weight(1f, fill = false),
-                    shape = MaterialTheme.shapes.large,
+                    shape = MaterialTheme.shapes.medium,
                     color = MaterialTheme.colorScheme.surface,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
                 ) {
                     LazyColumn(
                         modifier = Modifier.fillMaxWidth(),
@@ -152,7 +166,8 @@ private fun NotificationAppPicker(
                                     Text(
                                         if (app.eligible) app.packageName else "当前不可用，可取消此选择",
                                         style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        color = if (app.eligible) MaterialTheme.colorScheme.onSurfaceVariant
+                                        else MaterialTheme.colorScheme.error,
                                     )
                                 }
                             }

@@ -1,5 +1,147 @@
 # 项目交接说明 — superagent-android
 
+## 2026-12-05 提交与合并到 main
+
+- 本轮全部改动在 `trial/astra-compose` 上提交（`d5a13c6`），并快进合并进本地 `main`；**未推送**。
+- 交接文档本身在一次「只读前两行再整文件写入」的操作中被截断，已按 `c4c1c41` 的基线与本会话记录重建（下面各节即重建结果），并随同一次提交修回。
+- 桌面 APK：trial `49B398F9…82F16`、debug `7E0799AB…73EB9`（提醒页改动之后）。
+
+## 2026-12-05 提醒页：读不到调度能力时保留按钮并在点击时提示
+
+- `nativeschedule/LocalReminderActivity.kt`：「在系统设置中开启精确闹钟」现在在**读不到调度能力**（`capability == null`）时也显示；点击不再去打开系统设置，而是提示「没有读到调度能力，暂时打不开精确闹钟设置；稍后刷新本页再试。」。
+- 可见条件：`capability == null`，或（能力读到了、还不能精确、且系统 ≥ API 31）。精确闹钟已可用、或系统低于 API 31 时仍然隐藏。
+- 状态词与文案不变：读不到时仍是「无法读取调度能力」+「提醒时间：暂时无法读取系统的调度能力。」
+- 验证：完整验证（assembleTrial / assembleDebug / testDebugUnitTest / lintTrial）全绿。**未在设备上触发过「读不到」这一档**（该路径几乎不可达：`LocalReminderScheduler.capability` 内部的取服务与 `canScheduleExactAlarms()` 都被 runCatching / try-catch 包住）；另外两档（未授权显示、已授权隐藏）此前已在模拟器上核对过，逻辑未变。
+- 桌面 APK 已更新：trial `49B398F9…82F16`，debug `7E0799AB…73EB9`。
+
+## 2026-12-05 删除日历新建事件；已授权后隐藏权限按钮；说明文字改人话
+
+- 删除日历「新建事件」：本机工具日历页的标题 / 开始 / 结束输入、确认新建事件按钮、写入权限状态标记、「另行允许手动写入日历」按钮，以及 `confirmNewEvent` 的校验与写入调用、写日历权限的 launcher 全部移除；读取日历（权限、选择日历、范围、查看事件）不变。store 侧 `insertEvent` / `CalendarRules.eventRefusal` 未动，只是不再被调用。
+- 权限授予按钮在已授权后**隐藏**（原来有的只是置灰）：资料来源页的「打开系统通知使用权设置」「允许读取日历」；本机工具通知页的「打开系统的通知使用权设置」、日历页的「允许读取所选日历」；本机提醒页的「在系统设置中开启精确闹钟」「开启通知」；受控手机使用页的「打开系统无障碍设置」。隐藏后分区仍显示当前状态，权限被撤回后按钮重新出现。
+- 说明文字改成人话（入口副标题、分区说明、选择页说明），状态词与事实句、错误提示、安全措辞未改。设置页入口说明由主 Agent 改写（见 `PhoneTrialScreen.kt`）。
+- 验证：`:app:assembleTrial :app:assembleDebug :app:testDebugUnitTest :app:lintTrial` 全绿。模拟器上先看未授权、再用 adb 授予（读日历、通知使用权、通知权限、精确闹钟、无障碍服务）后复看：按钮按预期消失、状态行照常显示；随后已恢复设备授权状态。截图 `.impeccable\review\perm-*.png`。
+- 待人拍板：本机提醒页在「读不到调度能力」或系统版本不支持精确闹钟时按钮也不显示（原来置灰可见）；日历页不再显示「写入权限」那一行；白名单「打开」为整行点击并新增一句说明；选择页不再回写宿主页的 `hostMessage`。
+- 桌面 APK 已更新：trial `A252886D…AA0B0`，debug `03AF1CD8…51E8F`。
+## 2026-12-05 设置入口改为独立页面；选择界面统一为搜索栏 + 复选框
+
+- 设置页的入口现在都打开**独立页面**（不再是页内目的地）：「Windows 配对」→ `PhonePairActivity`，「本机工具」→ `NativeToolsActivity`，其余入口本来就是独立 Activity。`PhoneTrialScreen.kt` 的 `TrialPage` 去掉 `Node / NodeAdvanced / Tools`（只留 `Tasks / NewTask / Detail / Settings / Memory`）；`TrialActions` 去掉 `node / advanced`，恢复 `setup`；底部导航保持任务 / 记忆 / 设置三项，记忆仍是页内目的地。`PhoneTaskActivity.kt` 的 `setup` / `tools` 改为 `go(...)`。
+- 选择类界面统一成「独立页面 + 搜索栏 + 复选框行」，形态与 `NotificationAppPickerActivity` 一致（`SourceTopBar`、搜索框带「清除」、`StateMark` 显示「已选 N 个 · M 个结果」、带边框 `Surface` + `LazyColumn`、`toggleable(role = Role.Checkbox)` 行、勾选即时生效）：
+  - 新增 `nativecapability/HostAppPickerActivity.kt`（含 `HostAppPickerActivity` 与 `HostLinkPickerActivity`）：多选，勾选即加入白名单、取消即移出。
+  - 新增 `nativecapability/CalendarPickerActivity.kt`：资料来源与本机工具共用；**单选语义**（勾另一个替换当前，取消勾选清除），文案写明「一次只能选一个日历」；无读取权限时不列来源。
+  - 清单新增三条 `exported="false"` 条目。
+- 条目审计：三个选择列表不再是「每项一个选定按钮」；白名单条目改为整行点击打开 + 一个行内文字动作「从白名单移除」（二次点击确认）；已授权资源每项一个行内「移除并归还授权」（二次点击确认）；页面级动作仍为按钮。
+- 逻辑未改：白名单开关 / 增删 / 打开、日历读写权限与来源读取、事件读取（≤50 条）与新建、通知摘要、SAF 的 Intent 与 mimeTypes、`launchableApps` 过滤（只是从 `NativeToolsActivity.kt` 搬到 `HostAppPickerActivity.kt`）。
+- 验证：`:app:assembleTrial :app:assembleDebug :app:testDebugUnitTest :app:lintTrial` 全绿；模拟器截图 `.impeccable\review\sel-*.png`（本机工具独立页、应用选择页、链接选择页、日历选择页）。
+- 待人拍板：日历是单选但用复选框外观（读屏会播报「复选框」）；白名单「打开」变成整行点击并新增一句说明；选择页不再回写宿主页的 `hostMessage`。
+- 桌面 APK 已更新：trial `237B68F8…6ED4`，debug `2207E7BE…DC28`。
+
+## 2026-12-05 导航收成三项；本机工具拆成入口列表与独立子页
+
+- 底部导航从五项收成三项：**任务 / 记忆 / 设置**。「节点」与「本机工具」不再是导航目的地，而是设置页里的入口：
+  - 「Windows 配对」——用六位码连接电脑；旧版手动凭据在页面底部
+  - 「本机工具」——外部入口、日历、通知、文件与媒体
+  - 在这两个页面（或旧版手动连接页）里时，底部「设置」保持高亮；返回先回到设置。
+  - `PhoneTrialScreen.kt`：`TrialTab` 去掉 Node / Tools；`TrialActions` 去掉 `setup`；设置页入口改为 `events.node` / `events.tools`。`PhoneTaskActivity.kt`：返回键在 Node / Tools 时回设置，在 NodeAdvanced 时回配对页。
+- 本机工具页（`nativecapability/NativeToolsActivity.kt`，由子代理改）拆成「首页入口列表 + 各区域独立页 + 各选择界面独立页」：
+  - 首页五个入口：外部入口 / 日历 / 通知 / 文件与媒体 / 受控手机使用。
+  - 外部入口页里的「从本机应用中选择入口」「显示可添加的官方文档链接」各自独立成选择页。
+  - 日历页里的日历单选独立成「选择日历」页。
+  - 通知页的「选择通知应用」仍是既有独立 Activity。
+  - 返回：选择页 → 区域页 → 首页 → `onBack()`；系统返回手势与顶栏返回走同一条 `previousStep`；`active` 语义不变。
+  - 白名单、权限、日历读写、通知摘要、SAF 的逻辑与 Intent 未改；去掉了分区标题的「四、／五、」序号前缀。
+- 验证：`:app:assembleTrial :app:assembleDebug :app:testDebugUnitTest :app:lintTrial` 全绿；模拟器截图 `.impeccable\review\nav3-*.png`（任务、设置、本机工具首页、日历选择页、应用选择页、配对页）。
+- 桌面 APK 已更新：trial `94A054E1…A399`，debug `6F4E080E…D2FF`。
+
+## 2026-12-05 删除旧调试页与旧连接启动器别名
+
+- 删除旧的「权限隔离检查」调试页：`app/src/debug/kotlin/superagent/android/debug/LocalTaskDebugActivity.kt`、`SessionIsolationDemo.kt`、`app/src/testDebug/kotlin/superagent/android/debug/SessionIsolationTest.kt`，以及 debug 清单里的对应条目。全仓库已无引用。
+- 主清单删除 `activity-alias .node.NodeConnectionLauncher`（原来在桌面留了一个「节点连接」图标，指向已弃用的手动连接页）。
+- 现在两个变体的启动器都只有任务页：trial 为「Superagent 任务」，debug 为「Superagent 任务（调试）」。「节点验收」（`AcceptanceActivity`）在普通 debug / trial 里是禁用的，只有 acceptance 变体启用。
+- 验证：`:app:assembleTrial :app:assembleDebug :app:testDebugUnitTest :app:lintTrial` 全绿；模拟器上 launcher intent 解析到 `PhoneTaskActivity`，旧组件返回 `No activity found`。桌面 APK 已更新（trial `6CB712FD…7570`，debug `332F8E9C…7AED`）。
+## 2026-12-05 节点目的地改用配对码（旧手动凭据弃用）
+
+- 来源：分支 `trial/astra-code-pairing` 的 `b841246`（六位码配对）与 `bcc4092`（节点恢复），两者都基于当前 `c4c1c41`。本轮只搬配对码链路：
+  - 原样搬入 `phone/PhonePairProtocol.kt`、`phone/PhonePairTransport.kt` 与两个测试 `PhonePairProtocolTest`、`PhonePairTransportTest`。
+  - `memory/candidate/MemoryInstallation.kt` 增加 `hasRecord()` 与 `forPairing()`（配对时自动生成安装密钥；记录损坏或密钥已在时拒绝，绝不静默轮换）。
+  - `node/NodeTls.kt` 增加 `trustFailure()`（来自 `bcc4092`）。
+  - `bcc4092` 其余部分（配对后恢复已选节点、按只读对账被中断的任务）**未搬**。
+- `phone/PhonePairActivity.kt` 重写为「宿主 + 薄壳」：状态机、文案、错误分支与原实现一致；配对进行中才给窗口加 FLAG_SECURE（原实现整页都加，debug 下无法截配对页）。清单新增 `.phone.PhonePairActivity`（`exported=false`）。
+- 导航：`TrialPage` 增加 `NodeAdvanced`；底部「节点」与设置里的「Windows 配对与网络」都进配对页；旧的手动凭据（端点 / 节点 ID / Bearer / 指纹）在配对页底部「高级：旧版手动凭据与 Worker（已弃用）」，页面标题改为「旧版手动连接」并加了弃用说明；从高级页返回回到配对页；任务流提示改为「先在『配对 Windows』连接电脑」。
+- 验证：`:app:assembleTrial :app:assembleDebug :app:testDebugUnitTest :app:lintTrial` 全部 BUILD SUCCESSFUL（含新搬的两个配对测试）。模拟器截图 `.impeccable\review\phone-pair.png`、`phone-node-advanced.png`。**未验证**：端到端配对（需要 Windows 控制面的配对服务）、真机。
+- 桌面 APK 已更新：`Superagent-trial-20261205.apk`（`6D630DB3…0A33`）、`Superagent-debug-20261205.apk`（`409EA2DB…B50F5`），均为本轮改动后的构建。
+- 注意：finish review 的证据集里 `phone-node.png` 已是配对页之前的旧图；配对页与高级页**没有**经过 finish review。
+
+## 2026-12-05 阶段 4.4 收尾：finish review（两端均 ship）与 DESIGN.md
+
+- 安卓端独立 finish review（只读评审，M4 low）：第一轮 `disposition: fix`，7 条全部落实后重拍 23 张规范截图，复验 `disposition: ship`（23 张无回归）。
+  - 字体放大下分区标题被状态词劈开 → `TrialSection` 抬头改 `FlowRow`，放不下时状态词移到下一行。
+  - 本机工具页、本机提醒页一屏多个实心主按钮 → 各留一个实心，其余改描边。
+  - 无顺序含义的「一、／二、／三、」分区编号 → 去掉（本机工具、受控手机使用）。
+  - 权限管理空态整页只剩裸标题 → 空范围也放进纸面分区。
+  - 截图里的合成任务没有示例标记 → `seed-phone-task-ui-1.xml` 的标题改为「示例：…」开头。
+  - 面单字段数为奇数时补一格空白 → 最后一行整行铺满（`Waybill.kt`）。
+  - 本机任务页同一事实说了两遍 → 删掉重复句，只在有最近一次调用时显示「最近一次：…」。
+  - 复验后追加（评审记录的观察项）：本机任务页「开启本机工具」改描边，「运行」保持唯一实心。
+- 规范截图（最终状态）：`.impeccable\review\phone.png`、`phone-*.png`（浅色 15 张、深色 5 张、字体放大 3 张）。完整验证在最后一次改动后重跑：`:app:assembleTrial :app:assembleDebug :app:testDebugUnitTest :app:lintTrial` 全部 BUILD SUCCESSFUL。
+- 评审明确留下的未验证项：一加 13 真机；release 构建下的窗口保护；记忆页确认子页（未配对触发不了）；页内目的地时整窗排除自动填充与软键盘缩放继承主页面窗口。
+- 「示例」标记做在注入数据上，界面本身没有标记合成记录的机制（数据层保证，不是界面层保证）。
+- Web 控制台：出图流程由子代理重建（用当前组件 + 示例数据渲染自包含 HTML 再交给 `shot`），产出 `.impeccable\review\desktop.png`、`mobile.png` 与 13 组 `web-*`（各 2 张）。第一轮 `disposition: fix`（8 条），全部落实并重拍 30 张后复验 `disposition: ship`：删掉契约外的「状态」列（并入「最近一次扫描」格）、flag 行右侧给出「去决定」主操作、时间戳改等宽、删除 `.crumb` 小标签、`<details>` 改自绘折角、收回规格外颜色角色（成功绿/琥珀/危险按钮的旗红及 5 个规格外色值）、状态标记回到对象旁、虚线只留给未证实。主 Agent 复核：`pnpm typecheck` 通过、`npx vitest run console` 11 文件 / 136 项通过、`detect --json --changed` 返回 `[]`（中途把第 6 条的左侧色条改成行首横线以消除 `side-tab`）。
+- `DESIGN.md` 已写（项目根 `E:\projects\super personal assistant\DESIGN.md`，313 行；sidecar `.impeccable\design.json`，schemaVersion 2），由 documenter 从已出货代码取令牌与规则，两端共用一个世界；主 Agent 抽查后修正了安卓面单字段格列数（2 列）与扫描时间列宽（72dp）两处与实现不符的描述。评审留下的残留按「未写入系统」记录，没有写成规则。
+- 真机验收记录：待一加 13。全部改动未提交。
+
+## 2026-12-05 阶段 4.3 追加：底部导航的「节点 / 本机工具 / 记忆」改为页内目的地（已编译、已单测、已 Lint、已模拟器验收）
+
+- 用户拍板：三个目的地做成页内，而不是打开独立页面。全部改动未提交。
+- 三个页面各自拆成「宿主 + 薄壳」，仍在同一个文件里：
+  - `node/NodeConnectionActivity.kt`：`NodeConnectionHost(onBack, active)` + `NodeConnectionState` 持有状态 + 薄壳 `NodeConnectionActivity`。包内原有的 `internal object NodeConnectionHost`（启动服务用）保留，与同名组合函数共存。
+  - `nativecapability/NativeToolsActivity.kt`：`NativeToolsHost(onBack, active)`，四个 launcher（读日历 / 写日历 / 文档 / 媒体）搬进宿主。
+  - `memory/candidate/MemoryCandidateActivity.kt`：`MemoryCandidateHost(onBack, active)` + `MemoryCandidateController`；确认子页与主视图两态、`previousStep()` 逐句保留，只是「结束页面」改为调用 `onBack`。
+- 薄壳 Activity 的类名、包名、清单声明、`finish()` 行为都没变，其它页面对它们的跳转照旧可用。
+- `active` 的语义是「是不是当前在前台的那个目的地」：false→true 执行原 `onStart`+`onResume`（订阅观察者、刷新、应用挂起动作），true→false 执行原 `onPause`+`onStop`（释放观察者），离开组合执行原 `onDestroy`；一直是 false 时不订阅、不轮询、不发起动作，状态与输入原样保留。
+- 主导航（`phone/PhoneTrialScreen.kt`、`phone/PhoneTaskActivity.kt`）：`TrialPage` 增加 `Node / Tools / Memory`；三个宿主用 `Destination` 容器同时保持组合，只有在前台的那个被绘制、接收触摸与读屏（其余 alpha 0 + `clearAndSetSemantics` + zIndex 在后）；底部导航栏在这三个目的地常驻并高亮当前 tab；`events.node / tools / memory` 与设置页的「Windows 配对与网络」改为 `startPage` 页内切换。返回键：任一目的地 → 任务列表 → 退出。
+- 本轮修掉的问题：
+  - 合并后的 4 个编译错误：节点页缺 `rememberLauncherForActivityResult` 导入；`NodeConnectionState` 构造参数顺序；记忆页取返回键分发器要转 `ComponentActivity`；`OnBackPressedDispatcher` 没有 `removeCallback`，改用 `callback.remove()`。
+  - 宿主页面底部多出约 48dp 重复留白（宿主自己按系统导航栏留了内边距，外面的导航栏已留过）：宿主区域加 `consumeWindowInsets(NavigationBarDefaults.windowInsets)`。
+- 验证：`:app:assembleTrial :app:assembleDebug :app:testDebugUnitTest :app:lintTrial` 全部 BUILD SUCCESSFUL。模拟器（1080×2400）实测：切 tab 时导航栏常驻且高亮；在节点页输入 `node-42` → 切到本机工具 → 切回节点，输入仍在；从节点页点「本地任务」进入独立页面，返回后节点页滚动位置还在；记忆页返回 → 任务列表 → 再返回退出；深色与 `font_scale 1.3` 各抽一页。设备已恢复 `Night mode: no`、`font_scale 1.0`。截图在 `.impeccable\review\phase44-*.png`。
+- 未验证：记忆页的确认子页（未配对时「预览并确认」只提示先配置节点连接，本环境触发不了）；一加 13 真机；release 构建下的窗口保护；页内时整窗排除自动填充与 `SOFT_INPUT_ADJUST_RESIZE` 只作用于薄壳窗口（页内继承主页面窗口）。
+- 口径变化（待你确认）：节点页的本地网络与通知权限改走 ActivityResult API（`PhoneLanAccess.REQUEST` 1210 不再被该页使用，主页面仍在用）；本机工具页在宿主没有 Activity 时会显示一句新文案「无法打开：这一页没有宿主应用。」。
+- 下一步 4.4：finish review、DESIGN.md、真机验收记录；提交授权仍未给出。
+## 2026-12-05 阶段 4.3 其余 10 个原生页面迁到 Compose（已编译、已单测、已 Lint、已模拟器验收）
+
+- 分支 `trial/astra-compose`，全部改动未提交。新增 `app/src/main/kotlin/superagent/android/phone/TrialParts.kt`：`TrialTopBar`（标题 + 返回）、`TrialSection`（带边框分区，可带状态线与状态词）、`TrialNote`（事实行）、`TrialAlarm`（需要你处理的事）。四个并行批次共用这组部件。
+- 迁到 Compose 的 10 页（类名、包名、intent、清单声明均未动）：`policy/PolicyManagementActivity`、`node/NodeConnectionActivity`、`local/interactive/LocalTaskActivity`、`memory/candidate/MemoryCandidateActivity`、`memory/downlink/ApprovedMemoryActivity`、`phoneuse/PhoneUseControlActivity`、`nativecapability/NativeToolsActivity`、`local/intent/WorkIntentActivity`、`nativeschedule/LocalReminderActivity`。
+- 统一做法：基类改为 `phone.TrialActivity`（自带 `enableEdgeToEdge`、release 下 FLAG_SECURE、拒绝被遮挡触摸）；`Scaffold` + `TrialTopBar` + 可滚动 `Column`；状态一律 `StateMark`（线形 + 文字）；`android.app.AlertDialog` 改为 `TrialSheet`；旧式 `onActivityResult` / `onRequestPermissionsResult` 改为 `registerForActivityResult`，发出的 Intent 与结果处理逐字保留。
+- 返回键：`MemoryCandidateActivity`、`WorkIntentActivity` 原来继承 `StepBackActivity`，现在用页内状态表示主视图/确认页，`onBackPressedDispatcher` 与顶栏返回都走同一个 `previousStep()`，行为与原来一致。`StepBackActivity.kt` 未改。
+- 本轮修掉的问题：
+  - Lint 4 个错：节点连接页与本机任务页的整窗自动填充排除丢了 API 26 守卫，已补 `SDK_INT >= O`。
+  - 本机任务页收起模型设置时会清掉 FLAG_SECURE（迁到 `TrialActivity` 后才出现的回退）。现在该页在 release 下全程保持窗口保护；debug 不受影响。
+  - 分区抬头：标题太长时状态词被挤成两行，改为标题占剩余宽度并与状态词首行对齐。
+  - 节点连接页「保存 / 更新凭据」「清除凭据」在字体放大时断词，改为每行一个整宽按钮。
+- 验证：`:app:assembleTrial :app:assembleDebug :app:testDebugUnitTest :app:lintTrial` 全部 BUILD SUCCESSFUL。模拟器（1080×2400，android-36 x86_64）按真实导航路径逐页截图：10 页浅色各一张；深色与 `font_scale 1.3` 各抽 4–5 页。设备已恢复为 `Night mode: no`、`font_scale 1.0`。截图在 `.impeccable\review\phase43-*.png`。
+- 验收路径：节点连接（底部「节点」）→ 页内按钮进「本地任务」；记忆候选（底部「记忆」）→ 页内按钮进「已审核记忆」；本机工具（底部「本机工具」）；安装公钥登记 / 权限管理 / 本机提醒 / 受控手机使用在设置页入口列表。其余页面未导出，`am start` 与 `run-as` 都被系统拒绝，只能点按进入。
+- 截图里的数据都是本机未配对、未联网状态下的真实空态，没有合成数据。
+- 未验证：一加 13 真机（ColorOS 授权、通知监听、切后台、真实 M4 链路、日用包 FLAG_SECURE 下的表现）；release 构建下的 FLAG_SECURE 实际效果；日期时间选择器仍是平台 `DatePickerDialog`/`TimePickerDialog`，未在模拟器上点开验证。
+- 待你定的口径（都不阻塞）：
+  - 各页新增的状态词是新拟的（原页没有「状态词」这一层），例如权限管理页的「有效 / 已到期 / 未证实 / 需要输入」。
+  - 记忆候选页：「已提交」用未证实线（未审核就是未审核）；本机同步缓存的「空闲 / 失败」用停止线。
+  - 本机工具页原本被覆盖、实际看不到的「已加入白名单：X」消息，现在单独显示。
+  - 字体放大到 1.3 时，「二、日历（CalendarContract）」这类长标题仍会出现「）」单独成行。
+- 下一步 4.4：finish review、DESIGN.md、真机验收记录；底部导航的「节点 / 本机工具 / 记忆」是否改成页内目的地（需要把各页 Activity 的接线搬进主页面，属第二轮重构）待定。
+
+## 2026-12-05 阶段 4.1–4.2 安卓设计系统与手机任务流（已编译、已模拟器验收）
+
+- 分支 `trial/astra-compose`（HEAD `c4c1c41`）上新增设计系统，未提交。改动两个文件：
+  - `app/src/main/kotlin/superagent/android/phone/TrialTheme.kt`（重写）：`Waybill` 颜色对象（纸 `#faf7f0`、墨 `#1d1b18`、扫描蓝 `#1f5fbf`、旗红 `#b3261e`、细规线 `#e0d9c8`、浅色桌面 `#f2ede1`；夜间桌面 `#14130f`、夜间墨 `#ece7da`、夜间扫描蓝 `#7fb0ff`、夜间旗红 `#f0705f`）；浅色与深色两套 `ColorScheme`；形状 8/12/16/28dp；`TextStyle.tabular()` 等宽数字。`TrialActivity` 的遮挡触摸拒绝与 `TrialSheet` 的安全窗口策略原样保留，只把对话框改成带细规线的纸面。
+  - `app/src/main/kotlin/superagent/android/phone/Waybill.kt`（新增）：`WorkState`（Live/Unconfirmed/Waiting/Stopped/Flag）、`StateLine`（线形：实线蓝=进行、虚线=未证实、短线=等待、斜杠划断=已停、红线=需要你决定）、`StateMark`（线形 + 文字）、`Slip`（纸质面单：单号、字段格、逐条扫描记录）、`Ledger`/`LedgerRow`（记录行：标题 + 状态线与状态词 + 事实 + 操作）。面单在深浅两种方案下都是纸色，与 Web 控制台一致。
+- 没有改任何页面结构：现有 4 个 Compose 页面只通过主题换色。
+- 4.2 手机任务流：`PhoneTrialScreen.kt` 与 `PhoneTaskActivity.kt` 重写。抽屉换成底部导航栏（任务 / 节点 / 本机工具 / 记忆 / 设置）；首页是任务记录列表，右下角一个 FAB「新任务」；新任务页是来源面板 + 交办内容；详情页是一张面单（抬头带状态线与状态词、字段格、逐条扫描记录）；设置页是入口列表。`TrialSourcesActivity.kt`、`NotificationAppPickerActivity.kt` 改用新组件与 Material 顶栏。节点 / 本机工具 / 记忆三个目的地暂时打开既有原生页面，4.3 迁到 Compose 后换成页内目的地。
+- 阶段 → 状态线映射（`trialPhaseState`）：reading / router / ready / done 为进行线；forwarding 为等待线；stopped 为停止线；unknown 与未知取值为未证实线；failed 为红线。原有的长句文案（`trialPhaseLabel`）保留为事实行。
+- 新增本机记录字段：`created:<id>`（记录时间）与 `phaseKey:<id>`（阶段键），旧记录清理时一并删除；`TrialRecent` 增加状态、状态词与上次核对时间。配对、签名、预览、停止、遮挡触摸拒绝、安全窗口策略等逻辑未改。
+- 验证环境：用户指定 SDK 为 `superagent-android-spike\android-aar-probe\.gradle-user-home\local-android-sdk`；经用户同意写入许可证接受文件，Gradle 自动补装 build-tools 36.0.0、platform 37.0、platform-tools。模拟器用 `E:\projects\run\pjz110-system-location-module\.tools\sdk` 的 emulator 37.2.12 + android-36 x86_64 镜像，AVD 与模拟器主目录放在 `.impeccable\review\avd`、`emu-home`（不改用户配置）。
+- 验证结果：`:app:assembleTrial :app:assembleDebug :app:testDebugUnitTest :app:lintTrial` 全部通过。模拟器（1080×2400）截图核对任务列表、新任务、详情、设置、来源设置五页；`cmd uimode night yes` 深色与 `font_scale 1.3` 各跑一遍并已恢复为 `no` / `1.0`。截图在 `.impeccable\review\phase4-*.png`。
+- **截图里的任务是合成示例数据**（`.impeccable\review\seed-phone-task-ui-1.xml` 经 `run-as` 写入 debug 包私有配置），只用于渲染列表与面单，不是真实任务；模拟器上的 debug 包未联网、未配对。
+- 未验证：ColorOS 授权、通知监听、切后台、拆单、真实 M4 链路、日用包（FLAG_SECURE）下的表现，均需一加 13 真机。
+- 下一步 4.3：把其余 10 个原生 View 页面逐页迁到 Compose（策略、节点连接、记忆候选、本机工具、工作意图、提醒、本机任务、已批准记忆、Phone Use、StepBack），并把底部导航的节点 / 本机工具 / 记忆换成页内目的地；4.4 做 finish review、DESIGN.md 与真机验收记录。全部改动未提交。
 ## 2026-12-04 合入 12/10 Android 17 试用候选
 
 - Astra 补丁以 e8c8eb0 为父版本重放，内容核对后合入本地 main 的 e70c7eb。配套控制面为本地 next 的 b4453e6。试用包使用独立包名 superagent.android.trial。

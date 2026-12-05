@@ -1,28 +1,49 @@
 package superagent.android.memory.downlink
 
-import android.app.Activity
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
-import android.text.InputType
-import android.util.TypedValue
 import android.view.WindowManager
-import android.widget.Button
-import android.widget.EditText
-import android.widget.LinearLayout
-import android.widget.ScrollView
-import android.widget.TextView
+import androidx.activity.compose.setContent
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Button
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.unit.dp
 import java.lang.ref.WeakReference
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
-import superagent.android.BuildConfig
 import superagent.android.node.NodeConnectionConfig
 import superagent.android.node.NodeCredentialStore
 import superagent.android.node.NodeCredentialUnreadableException
 import superagent.android.node.NodeEnrollment
+import superagent.android.phone.Ledger
+import superagent.android.phone.TrialActivity
+import superagent.android.phone.TrialNote
+import superagent.android.phone.TrialSection
+import superagent.android.phone.TrialTheme
+import superagent.android.phone.TrialTopBar
+import superagent.android.phone.WorkState
 
 /**
  * The screen of the approved memories of this device.
@@ -47,7 +68,7 @@ import superagent.android.node.NodeEnrollment
  * - release builds protect the window from screenshots and from the preview in the recents
  *   of the system, while a debug build lets a tester take a picture of the screen.
  */
-class ApprovedMemoryActivity : Activity() {
+class ApprovedMemoryActivity : TrialActivity() {
 
     /** The store of the credential of this device. */
     private lateinit var credentials: NodeCredentialStore
@@ -70,28 +91,44 @@ class ApprovedMemoryActivity : Activity() {
     private val main = Handler(Looper.getMainLooper())
 
     /** The line that names the account of this device. */
-    private lateinit var accountLabel: TextView
+    private var accountText by mutableStateOf("")
+
+    /** The state of the account, as the line and the word say it. */
+    private var accountState by mutableStateOf(WorkState.Unconfirmed)
+
+    /** The word of the state of the account. */
+    private var accountWord by mutableStateOf("")
 
     /** The line that tells what the downlink is doing. */
-    private lateinit var stateLabel: TextView
+    private var syncText by mutableStateOf("")
+
+    /** The state of the downlink, as the line and the word say it. */
+    private var syncState by mutableStateOf(WorkState.Unconfirmed)
+
+    /** The word of the state of the downlink. */
+    private var syncWord by mutableStateOf("")
 
     /** The line that tells what happened. */
-    private lateinit var statusLabel: TextView
+    private var statusText by mutableStateOf("")
 
     /** The field that holds the words of the user. */
-    private lateinit var queryInput: EditText
+    private var query by mutableStateOf("")
 
     /** The part of the screen that holds the result of the search. */
-    private lateinit var results: LinearLayout
+    private var results by mutableStateOf(emptyList<ApprovedMemoryHit>())
+
     private var displayedSyncAt: Long = 0L
     private var requestedSync = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        if (BuildConfig.PROTECT_SENSITIVE_WINDOWS) window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
         credentials = NodeCredentialStore(this)
-        buildUi()
+        setContent {
+            TrialTheme {
+                ApprovedMemoryPage()
+            }
+        }
     }
 
     override fun onResume() {
@@ -114,71 +151,83 @@ class ApprovedMemoryActivity : Activity() {
 
     // ------------------------------------------------------------------- ui
 
-    private fun buildUi() {
-        val padding = dp(20)
-        val column = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(padding, padding, padding, padding)
+    /**
+     * The screen: the account, the state of the downlink, the words of the user and the result
+     * of the search.
+     *
+     * The search and the refresh are two buttons, and the two of them are told apart: the search
+     * reads the cache of this device and never leaves it, the refresh asks for a round of the
+     * downlink.
+     */
+    @Composable
+    private fun ApprovedMemoryPage() {
+        Scaffold(
+            containerColor = MaterialTheme.colorScheme.background,
+            topBar = { TrialTopBar("已审核记忆", ::finish) },
+        ) { padding ->
+            Column(
+                Modifier.fillMaxSize().padding(padding).verticalScroll(rememberScrollState())
+                    .padding(start = 16.dp, end = 16.dp, bottom = 24.dp),
+                verticalArrangement = Arrangement.spacedBy(16.dp),
+            ) {
+                TrialSection("账号", state = accountState, word = accountWord.ifEmpty { null }) {
+                    TrialNote(accountText)
+                }
+                TrialSection("同步", state = syncState, word = syncWord.ifEmpty { null }) {
+                    TrialNote(syncText)
+                }
+                if (statusText.isNotBlank()) {
+                    Text(statusText, style = MaterialTheme.typography.bodyMedium)
+                }
+                OutlinedTextField(
+                    value = query,
+                    onValueChange = { query = it },
+                    modifier = Modifier.fillMaxWidth(),
+                    label = { Text("在本机已同步的记忆中查找") },
+                    singleLine = true,
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(
+                        onClick = { onSearchClicked() },
+                        modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+                    ) {
+                        Text("查询")
+                    }
+                    OutlinedButton(
+                        onClick = { onRefreshClicked() },
+                        modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+                    ) {
+                        Text("刷新")
+                    }
+                }
+                if (results.isNotEmpty()) {
+                    Ledger {
+                        results.forEachIndexed { index, hit ->
+                            if (index > 0) {
+                                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                            }
+                            MemoryHit(scopeLabel(hit.scopeType), hit.memoryId, hit.excerpt)
+                        }
+                    }
+                }
+            }
         }
-        val scroll = ScrollView(this).apply {
-            isFillViewport = true
-            addView(column)
-        }
-        setContentView(scroll)
+    }
 
-        column.addView(TextView(this).apply {
-            text = "已审核记忆"
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f)
-            setPadding(0, 0, 0, dp(8))
-        })
-        accountLabel = TextView(this).apply {
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
-            setPadding(0, 0, 0, dp(4))
+    /** One hit of the search: what it is and the excerpt of it, never the whole text. */
+    @Composable
+    private fun MemoryHit(scope: String, id: String, excerpt: String) {
+        Column(
+            Modifier.fillMaxWidth().padding(vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Text("$scope · $id", style = MaterialTheme.typography.bodyMedium)
+            Text(
+                excerpt,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
         }
-        column.addView(accountLabel)
-
-        stateLabel = TextView(this).apply {
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
-            setPadding(0, 0, 0, dp(4))
-        }
-        column.addView(stateLabel)
-
-        statusLabel = TextView(this).apply {
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
-            setPadding(0, 0, 0, dp(12))
-        }
-        column.addView(statusLabel)
-
-        queryInput = EditText(this).apply {
-            hint = "在本机已同步的记忆中查找"
-            setSingleLine(true)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
-            inputType = InputType.TYPE_CLASS_TEXT
-            setPadding(0, dp(6), 0, dp(6))
-        }
-        column.addView(queryInput)
-
-        val actions = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            setPadding(0, dp(4), 0, dp(8))
-        }
-        val searchButton = Button(this).apply {
-            text = "查询"
-            setOnClickListener { onSearchClicked() }
-        }
-        val refreshButton = Button(this).apply {
-            text = "刷新"
-            setOnClickListener { onRefreshClicked() }
-        }
-        actions.addView(searchButton, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-        actions.addView(refreshButton, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-        column.addView(actions)
-
-        results = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(0, dp(4), 0, 0)
-        }
-        column.addView(results)
     }
 
     // -------------------------------------------------------------- the state
@@ -206,8 +255,8 @@ class ApprovedMemoryActivity : Activity() {
         if (search?.partitionKey != oldPartition) {
             displayedSyncAt = 0L
             requestedSync = false
-            results.removeAllViews()
-            statusLabel.text = ""
+            results = emptyList()
+            statusText = ""
         }
     }
 
@@ -235,10 +284,14 @@ class ApprovedMemoryActivity : Activity() {
     /** Shows the account of this device and the state of its downlink. */
     private fun refresh() {
         val saved = enrollment
-        accountLabel.text = if (saved == null) {
-            "账号：本机尚未接入节点凭据，没有可查的记忆。"
+        if (saved == null) {
+            accountText = "账号：本机尚未接入节点凭据，没有可查的记忆。"
+            accountState = WorkState.Flag
+            accountWord = "尚未接入节点凭据"
         } else {
-            "账号：${saved.endpoint} · 节点 ${saved.nodeId}"
+            accountText = "账号：${saved.endpoint} · 节点 ${saved.nodeId}"
+            accountState = WorkState.Live
+            accountWord = "已接入节点凭据"
         }
         renderState(ApprovedMemoryRuntime.snapshot())
     }
@@ -249,14 +302,14 @@ class ApprovedMemoryActivity : Activity() {
         val held = runCatching { search?.size() ?: 0 }.getOrNull()
         if (state.lastSyncAt > displayedSyncAt) {
             displayedSyncAt = state.lastSyncAt
-            if (results.childCount > 0 || requestedSync) {
-                results.removeAllViews()
-                statusLabel.text = "同步完成，可以重新查询。"
+            if (results.isNotEmpty() || requestedSync) {
+                results = emptyList()
+                statusText = "同步完成，可以重新查询。"
             }
             requestedSync = false
         } else if (requestedSync && state.phase in setOf(ApprovedMemoryPhase.FAILED, ApprovedMemoryPhase.BLOCKED)) {
             requestedSync = false
-            statusLabel.text = "同步失败（${state.code}），仍可查询上次同步的记忆。"
+            statusText = "同步失败（${state.code}），仍可查询上次同步的记忆。"
         }
         val phase = when (state.phase) {
             ApprovedMemoryPhase.IDLE -> "空闲"
@@ -271,7 +324,14 @@ class ApprovedMemoryActivity : Activity() {
         }
         val reason = if (state.code.isEmpty()) "" else "（${state.code}）"
         val local = if (held == null) "本机缓存暂时无法读取" else "本机 $held 条"
-        stateLabel.text = "同步：$phase$reason · 上次同步 $last · $local"
+        syncText = "同步：$phase$reason · 上次同步 $last · $local"
+        syncState = when (state.phase) {
+            ApprovedMemoryPhase.IDLE -> WorkState.Stopped
+            ApprovedMemoryPhase.SYNCING -> WorkState.Waiting
+            ApprovedMemoryPhase.FAILED -> WorkState.Stopped
+            ApprovedMemoryPhase.BLOCKED -> WorkState.Flag
+        }
+        syncWord = phase
     }
 
     // ------------------------------------------------------------- the actions
@@ -280,28 +340,31 @@ class ApprovedMemoryActivity : Activity() {
     private fun onSearchClicked() {
         val reader = search
         if (reader == null) {
-            statusLabel.text = "本机尚未接入账号，没有可查的记忆。"
+            statusText = "本机尚未接入账号，没有可查的记忆。"
             return
         }
-        val query = queryInput.text?.toString().orEmpty().trim()
-        if (query.isEmpty()) {
-            statusLabel.text = "请输入要查找的词。"
+        val term = query.trim()
+        if (term.isEmpty()) {
+            statusText = "请输入要查找的词。"
             return
         }
-        statusLabel.text = "正在本机查找…"
+        statusText = "正在本机查找…"
         if (worker.isShutdown) return
         val weak = WeakReference(this)
         worker.execute {
             val hits = runCatching {
-                reader.search(query, ApprovedMemoryAccess.account(), ApprovedMemorySearch.DEFAULT_LIMIT)
+                reader.search(term, ApprovedMemoryAccess.account(), ApprovedMemorySearch.DEFAULT_LIMIT)
             }
             val target = weak.get() ?: return@execute
             target.main.post {
                 if (target.search !== reader || target.isDestroyed) return@post
-                hits.fold(target::renderHits) {
-                    target.results.removeAllViews()
-                    target.statusLabel.text = "暂时无法读取本机记忆。"
-                }
+                hits.fold(
+                    onSuccess = { found -> target.renderHits(found) },
+                    onFailure = {
+                        target.results = emptyList()
+                        target.statusText = "暂时无法读取本机记忆。"
+                    },
+                )
             }
         }
     }
@@ -309,8 +372,8 @@ class ApprovedMemoryActivity : Activity() {
     /**
      * Asks for a round of the downlink.
      *
-     * The round runs on the instance the service of the device holds, so the partition of
-     * the account has one writer and the state of the screen is the state of the service.
+     * The round runs on the instance the service of the device holds, so the partition of the
+     * account has one writer and the state of the screen is the state of the service.
      * When no instance runs, the screen reads the manifest once by itself and closes the
      * client it opened.
      */
@@ -318,16 +381,16 @@ class ApprovedMemoryActivity : Activity() {
         val saved = enrollment
         val partitionKey = search?.partitionKey
         if (saved == null || partitionKey == null) {
-            statusLabel.text = "本机尚未接入账号，无法同步。"
+            statusText = "本机尚未接入账号，无法同步。"
             return
         }
         requestedSync = true
         if (ApprovedMemorySyncHost.requestSync(partitionKey)) {
-            statusLabel.text = "已请求同步，等待控制面的清单…"
+            statusText = "已请求同步，等待控制面的清单…"
             return
         }
         requestedSync = false
-        statusLabel.text = "正在读取控制面的清单…"
+        statusText = "正在读取控制面的清单…"
         if (worker.isShutdown) return
         val weak = WeakReference(this)
         worker.execute {
@@ -341,7 +404,7 @@ class ApprovedMemoryActivity : Activity() {
             val target = weak.get() ?: return@execute
             target.main.post {
                 target.openCache()
-                target.statusLabel.text = when (outcome) {
+                target.statusText = when (outcome) {
                     is RefreshOutcome.Completed ->
                         "同步完成：本机 ${outcome.result.records} 条，本次下载 ${outcome.result.downloaded} 条，" +
                             "删除 ${outcome.result.removed} 条。"
@@ -376,20 +439,13 @@ class ApprovedMemoryActivity : Activity() {
     }
 
     /** Shows the result of the search. Every hit carries an excerpt and never the whole text. */
-    private fun renderHits(hits: List<ApprovedMemoryHit>) {
-        results.removeAllViews()
-        if (hits.isEmpty()) {
-            statusLabel.text = "本机已同步的记忆里没有找到这个。"
+    private fun renderHits(found: List<ApprovedMemoryHit>) {
+        results = found
+        if (found.isEmpty()) {
+            statusText = "本机已同步的记忆里没有找到这个。"
             return
         }
-        statusLabel.text = "本机找到 ${hits.size} 条（最多显示 ${ApprovedMemorySearch.DEFAULT_LIMIT} 条）。"
-        for (hit in hits) {
-            results.addView(TextView(this).apply {
-                text = "· ${scopeLabel(hit.scopeType)} · ${hit.memoryId}\n  ${hit.excerpt}"
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
-                setPadding(0, dp(4), 0, dp(8))
-            })
-        }
+        statusText = "本机找到 ${found.size} 条（最多显示 ${ApprovedMemorySearch.DEFAULT_LIMIT} 条）。"
     }
 
     /** The name of a scope, as the user reads it. */
@@ -398,9 +454,6 @@ class ApprovedMemoryActivity : Activity() {
         ApprovedMemoryScopeType.NODE_ENV -> "本机"
         ApprovedMemoryScopeType.PROJECT -> "项目"
     }
-
-    /** The size of a value in the density of the screen. */
-    private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
 }
 
 /** What one refresh of the screen found. */
