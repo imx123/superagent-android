@@ -1,5 +1,6 @@
 package superagent.android.nativecapability
 
+import android.os.Build
 import android.os.Bundle
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.BorderStroke
@@ -117,10 +118,11 @@ class NotificationAppPickerActivity : TrialActivity() {
 private fun SourceModeMenu(app: NotificationApp, selected: NoticeMode, change: (NotificationApp, NoticeMode) -> Unit) {
     var open by remember { mutableStateOf(false) }
     var confirmation by remember { mutableStateOf<NoticeMode?>(null) }
+    val supported = noticeModeForSdk(Build.VERSION.SDK_INT, NoticeMode.Full)
     Box {
-        TextButton(onClick = { open = true }) { Text(selected.caption) }
+        TextButton(onClick = { open = true }) { Text(selected.intersect(supported).caption) }
         DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
-            NoticeMode.entries.filter { app.eligible || it == NoticeMode.Off }.forEach { mode ->
+            NoticeMode.entries.filter { it <= supported && (app.eligible || it == NoticeMode.Off) }.forEach { mode ->
                 DropdownMenuItem(text = { Text(mode.caption) }, onClick = {
                     open = false
                     if (mode > selected && mode >= NoticeMode.Title) confirmation = mode else change(app, mode)
@@ -170,6 +172,10 @@ private fun NotificationAppPicker(
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
+            if (live && noticeModeForSdk(Build.VERSION.SDK_INT, NoticeMode.Full) == NoticeMode.Metadata) {
+                Text("Android 11 及更早版本只发应用和时间，不读取通知标题或正文。",
+                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
             if (message.isNotEmpty()) Text(message, color = MaterialTheme.colorScheme.error)
             OutlinedTextField(
                 value = search,

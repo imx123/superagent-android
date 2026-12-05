@@ -12,6 +12,7 @@ import superagent.android.policy.PolicyEvaluation
 import superagent.android.policy.PolicySessionKey
 import superagent.android.policy.PolicySessionNamespace
 import superagent.android.policy.PolicyStore
+import superagent.android.policy.PolicyTermLimit
 import superagent.android.policy.PolicyTermLimitOutcome
 import superagent.android.policy.PolicyWriteResult
 
@@ -75,15 +76,14 @@ internal interface PermissionSyncPolicy {
      * Writes the term the control plane published for one capability of one session.
      *
      * A limit can only take away, so a term that is longer or a limit that is taken away changes nothing a call could
-     * feel. The answer says whether the limit became stricter than the one this device held.
+     * feel. A refused durable write is not evidence that a term is already in effect.
      */
     fun limitExpiryByControlPlane(
         session: PolicySessionKey,
         capability: PolicyCapability,
-        expiresAt: String?,
-    ): Boolean = false
-
-    fun limitResourceExpiry(session: PolicySessionKey, capability: PolicyCapability, subject: String, expiresAt: String?): Boolean = false
+        term: PolicyTermLimit,
+        subject: String? = null,
+    ): PolicyTermLimitOutcome = PolicyTermLimitOutcome.Unchanged
 
     /**
      * The moment the policy of this device reads the time from.
@@ -340,7 +340,19 @@ internal class PermissionSyncClient(
         phase = PermissionSyncPhase.SYNCING
         publish()
         captureUserChanges()
-        if (!pullState() || closed.get()) return RETRY_MILLIS
+        when (val pull = pullState()) {
+            PullResult.Unavailable -> return RETRY_MILLIS
+            is PullResult.TermWriteBlocked -> {
+                // The reply authenticated this installation, but we did not install all
+                // restrictions. Never send an expansion under that uncertainty; do allow
+                // the safe sequence prefix of explicitly queued restrictions to proceed.
+                if (!closed.get()) pushChanges(restrictOnly = true)
+                block(pull.code)
+                return RETRY_MILLIS
+            }
+            PullResult.Applied -> if (closed.get()) return RETRY_MILLIS
+        }
+
         pushChanges()
         // A sync that was blocked during the round stays blocked: the reason it was blocked
         // is the reason the user has to see.
@@ -392,27 +404,32 @@ internal class PermissionSyncClient(
      * open conflict. The identities of the changes that wait to be sent are asked for as
      * well, so a change that fell out of the recent confirmations is still confirmed.
      */
-    private fun pullState(): Boolean {
+    private sealed interface PullResult {
+        object Applied : PullResult
+        object Unavailable : PullResult
+        data class TermWriteBlocked(val code: String) : PullResult
+    }
+
+    private fun pullState(): PullResult {
         val epoch = store.installationEpoch()
         val after = store.pullCursor()
         // The identities of the changes that wait the longest are asked for, so a change that
         // fell out of the recent confirmations of the control plane is confirmed as well.
         val known = store.pending().map { it.changeId }.take(CONFIRM_QUERY_LIMIT)
         val answer = transport.pull(config.nodeId, epoch, after, known)
-        if (closed.get()) return false
+        if (closed.get()) return PullResult.Unavailable
         return when (answer) {
             is PermissionSyncAnswer.Ok -> {
                 if (answer.value.installationEpoch != epoch || answer.value.after != after) {
                     block(OkHttpPermissionSyncTransport.CODE_PROTOCOL)
-                    return false
+                    return PullResult.Unavailable
                 }
                 if (answer.value.revision < after) {
                     block(CODE_HISTORY_GAP)
-                    return false
+                    return PullResult.Unavailable
                 }
                 exactExpirySupported = answer.value.exactResourceExpiry
                 store.observeExactExpiry(exactExpirySupported)
-                applyPull(answer.value)
                 // Whether the control plane speaks the restrict-only operation is a fact about
                 // the control plane, so it is written down: a change of that operation is only
                 // ever sent to a control plane that said it takes it, and the screen may say
@@ -425,19 +442,21 @@ internal class PermissionSyncClient(
                 // change of a term is never lost and never sent to a control plane that
                 // refuses it twice.
                 store.observeChangeExpiry(true)
-                store.advancePullCursor(answer.value.revision)
                 store.observeDeviceSeq(answer.value.lastDeviceSeq)
+                val failedTerm = applyPull(answer.value)
+                if (failedTerm != null) return PullResult.TermWriteBlocked("term-limit:" + failedTerm)
+                store.advancePullCursor(answer.value.revision)
                 code = if (answer.value.gap) CODE_HISTORY_GAP else ""
-                true
+                PullResult.Applied
             }
             is PermissionSyncAnswer.Refused -> {
                 if (answer.code == CODE_UNAUTHORIZED) failClosed(answer.code) else block(answer.code)
-                false
+                PullResult.Unavailable
             }
             PermissionSyncAnswer.Unreachable -> {
                 code = CODE_UNREACHABLE
                 publish()
-                false
+                PullResult.Unavailable
             }
         }
     }
@@ -450,21 +469,12 @@ internal class PermissionSyncClient(
      * queue, the narrowings of the control plane are applied to this device and the work that
      * depends on them is stopped.
      */
-    private fun applyPull(response: PermissionPullResponse) {
-        store.putScopeViews(response.scopes)
-        store.putConflicts(response.conflicts)
-        for (id in response.confirmedChangeIds) {
-            store.remove(id)
-        }
+    private fun applyPull(response: PermissionPullResponse): String? {
+        val failedTerm = applyInboundExpiries(response.scopes)
         for (conflict in response.conflicts) {
             applyConflict(conflict)
         }
-        // The terms the control plane published are applied as soon as they are read, so the next call of a session
-        // is already under them.
-        applyInboundExpiries(response.scopes)
-        // A conflict that is not open any more was decided: the entries it took away and that the state of the control
-        // plane holds again are written back, and nothing else is touched.
-        liftResolvedOverlays(response)
+        // Revocations can still be applied even if a separate deadline failed to persist.
         val scopes = response.scopes.associateBy { it.scope }
         val changes = response.changes.sortedBy { it.revision }.map { it.change }
             .filter { it.scope is PermissionScope.Canonical && it.app == null && it.appGroup == null }
@@ -483,6 +493,14 @@ internal class PermissionSyncClient(
                 .filter { it.resourceScope.singleOrNull()?.let { resource -> resource !in stillGranted } == true }
                 .forEach(::applyRemoteChange)
         }
+        if (failedTerm != null) return failedTerm
+        // Do not publish, acknowledge or advance a partially materialized snapshot. In
+        // particular don't lift conflicts using an expiry that hasn't been installed.
+        liftResolvedOverlays(response)
+        store.putScopeViews(response.scopes)
+        store.putConflicts(response.conflicts)
+        for (id in response.confirmedChangeIds) store.remove(id)
+        return null
     }
 
     /**
@@ -578,7 +596,15 @@ internal class PermissionSyncClient(
             }
             if (grant == null || entry.subject !in grant.resourceScope) continue
             val authority = PolicyAuthority.of(entry.priorAuthority) ?: continue
-            val expiry = stricterExpiry(entry.priorExpiresAt, stricterExpiry(grant.expiry, grant.resourceExpiries[entry.subject]))
+            val exactExpiry = when (val term = grant.resourceExpiries[entry.subject]) {
+                PolicyTermLimit.Unknown -> {
+                    remaining += entry
+                    continue
+                }
+                is PolicyTermLimit.Until -> term.expiresAt
+                PolicyTermLimit.Absent, null -> null
+            }
+            val expiry = stricterExpiry(entry.priorExpiresAt, stricterExpiry(grant.expiry, exactExpiry))
             if (expiry != null && (PolicyExpiry.millisOf(expiry) ?: 0L) <= policy.nowMillis()) continue
             policy.restoreAfterConflictResolution(session, capability, entry.subject, authority, expiry)
         }
@@ -595,7 +621,8 @@ internal class PermissionSyncClient(
      * that this device really runs is touched, and the work that depends on a capability whose term became stricter is
      * stopped right away.
      */
-    private fun applyInboundExpiries(scopes: List<PermissionScopeView>) {
+    private fun applyInboundExpiries(scopes: List<PermissionScopeView>): String? {
+        var failure: String? = null
         for (view in scopes) {
             val sessionId = (view.scope as? PermissionScope.Canonical)?.controlSessionId ?: continue
             if (worker?.owns(sessionId) != true) continue
@@ -605,17 +632,31 @@ internal class PermissionSyncClient(
                     it.capability == capability.wire && it.app == null && it.appGroup == null
                 }
                 val held = policy.allowedSubjects(session, capability)
-                val stricter = policy.limitExpiryByControlPlane(session, capability, grant?.expiry)
-                var resourceStricter = false
-                if (exactExpirySupported && grant != null) {
-                    // Removed resources keep their ceiling; a fresh, explicit grant clears a previous deadline.
-                    for (resource in grant.resourceScope.toSet() + grant.resourceExpiries.keys) {
-                        if (policy.limitResourceExpiry(session, capability, resource, grant.resourceExpiries[resource])) resourceStricter = true
+                var stop = false
+                fun apply(term: PolicyTermLimit, resource: String? = null) {
+                    when (val outcome = policy.limitExpiryByControlPlane(session, capability, term, resource)) {
+                        PolicyTermLimitOutcome.Stricter -> stop = true
+                        is PolicyTermLimitOutcome.Refused -> {
+                            if (failure == null) failure = outcome.code
+                            stop = true
+                        }
+                        PolicyTermLimitOutcome.Unchanged -> Unit
                     }
                 }
-                if ((stricter || resourceStricter) && held.isNotEmpty()) stopWork(sessionId)
+                val whole = grant?.expiry?.let {
+                    if (PolicyExpiry.isInstant(it)) PolicyTermLimit.Until(it) else PolicyTermLimit.Unknown
+                } ?: PolicyTermLimit.Absent
+                apply(whole)
+                if (exactExpirySupported && grant != null) {
+                    // Removed resources keep their ceilings. A fresh explicit grant can clear only its own ceiling.
+                    for (resource in grant.resourceScope.toSet() + grant.resourceExpiries.keys) {
+                        apply(grant.resourceExpiries[resource] ?: PolicyTermLimit.Absent, resource)
+                    }
+                }
+                if (stop && held.isNotEmpty()) stopWork(sessionId)
             }
         }
+        return failure
     }
 
     /** The earlier of two terms; a term that is not there is not the earlier one. */
@@ -691,8 +732,13 @@ internal class PermissionSyncClient(
      * down, and the change that is sent is the very change that was captured, with the very
      * identity it was captured with.
      */
-    private fun pushChanges() {
-        val pending = store.pending()
+    private fun pushChanges(restrictOnly: Boolean = false) {
+        val queue = store.pending()
+        // Never skip an earlier sequence number to send a later record. When the local pull
+        // hasn't been installed, only a contiguous prefix that cannot widen authority is safe.
+        val pending = if (restrictOnly) queue.takeWhile {
+            it.record.operation in setOf(PermissionOperation.REVOKE, PermissionOperation.NARROW, PermissionOperation.REVOKE_RESOURCE)
+        } else queue
         if (pending.isEmpty()) return
         // A control plane that did not declare the restrict-only operation is never sent a
         // change of that operation: such a change would be answered as a record it cannot read
@@ -998,18 +1044,12 @@ internal class PolicyStoreSyncBridge(
         return result is PolicyWriteResult.Recorded
     }
 
-    override fun limitResourceExpiry(session: PolicySessionKey, capability: PolicyCapability, subject: String, expiresAt: String?): Boolean =
-        when (store.limitExpiryByControlPlane(session, capability, expiresAt, subject)) {
-            PolicyTermLimitOutcome.Stricter -> true
-            PolicyTermLimitOutcome.Unchanged -> false
-            is PolicyTermLimitOutcome.Refused -> error("Cannot persist resource deadline")
-        }
-
     override fun limitExpiryByControlPlane(
         session: PolicySessionKey,
         capability: PolicyCapability,
-        expiresAt: String?,
-    ): Boolean = store.limitExpiryByControlPlane(session, capability, expiresAt) is PolicyTermLimitOutcome.Stricter
+        term: PolicyTermLimit,
+        subject: String?,
+    ): PolicyTermLimitOutcome = store.limitByControlPlane(session, capability, term, subject)
 
     override fun nowMillis(): Long = clock.nowMillis()
 }

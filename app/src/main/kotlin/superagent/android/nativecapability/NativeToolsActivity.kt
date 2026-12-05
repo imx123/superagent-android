@@ -314,6 +314,10 @@ internal fun NativeToolsHost(onBack: () -> Unit, active: Boolean = true) {
     }
 
     fun openPicker(requestCode: Int, mimeTypes: Array<String>?) {
+        if (requestCode == REQUEST_WRITABLE && !SafPatchPlatform.supportsWriteOnDevice()) {
+            resourceStatus = "此安卓版本只能读取文件；安全修改文件需要 Android 11 或更高版本。"
+            return
+        }
         // Only the picker of the platform is used. This app never touches a file path and never
         // asks for a broad storage permission.
         val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
@@ -811,6 +815,7 @@ private fun ResourceSection(resources: ResourceView, actions: NativeToolsActions
         resources.withoutGrant > 0 -> "有资源的授权已失效"
         else -> "已保留 ${resources.resources.size} 个资源"
     }
+    val supportsFileWrite = SafPatchPlatform.supportsWriteOnDevice()
     TrialSection(title = "文件与媒体", state = state, word = word) {
         TrialNote(resources.status)
         OutlinedButton(
@@ -825,7 +830,11 @@ private fun ResourceSection(resources: ResourceView, actions: NativeToolsActions
         ) {
             Text("用系统选择器选择媒体")
         }
-        OutlinedButton(onClick = actions.pickWritable) { Text("另选文档，允许智能体提议替换内容") }
+        if (supportsFileWrite) {
+            OutlinedButton(onClick = actions.pickWritable) { Text("另选文档，允许智能体提议替换内容") }
+        } else {
+            TrialNote("此安卓版本只能读取文件；安全修改文件需要 Android 11 或更高版本。")
+        }
         if (resources.resources.isEmpty()) {
             TrialNote("还没有选定任何文档或媒体。")
         } else {
@@ -836,7 +845,7 @@ private fun ResourceSection(resources: ResourceView, actions: NativeToolsActions
                     LedgerRow(
                         title = resource.displayName ?: resource.uri,
                         state = if (lost) WorkState.Flag else WorkState.Live,
-                        word = if (lost) "授权已失效" else if(resource.writable) "允许提议写入" else "只读",
+                        word = if (lost) "授权已失效" else if (resource.writable && supportsFileWrite) "允许提议写入" else "只读",
                         facts = if (lost) {
                             listOf(resource.uri, "授权已失效，需要重新选择。")
                         } else {

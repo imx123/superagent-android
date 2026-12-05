@@ -6,6 +6,8 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import superagent.android.policy.PolicyExpiry
+import superagent.android.policy.PolicyTermLimit
 
 /**
  * The wire of the permission sync.
@@ -165,7 +167,16 @@ internal object PermissionSyncWire {
         grant.appGroup?.let { parts += "\"appGroup\":" + jsonString(it) }
         parts += "\"resourceScope\":" + jsonStringArray(grant.resourceScope)
         grant.expiry?.let { parts += "\"expiry\":" + jsonString(it) }
-        if (grant.resourceExpiries.isNotEmpty()) parts += "\"resourceExpiries\":" + grant.resourceExpiries.entries.joinToString(",", "{", "}") { jsonString(it.key) + ":" + jsonString(it.value) }
+        val resourceLimits = grant.resourceExpiries.mapNotNull { (resource, term) ->
+            val value = when (term) {
+                PolicyTermLimit.Absent -> return@mapNotNull null
+                PolicyTermLimit.Unknown -> NULL
+                is PolicyTermLimit.Until -> jsonString(term.expiresAt)
+            }
+            jsonString(resource) + ":" + value
+        }
+        if (resourceLimits.isNotEmpty()) parts += "\"resourceExpiries\":" +
+            resourceLimits.joinToString(",", "{", "}")
         return "{" + parts.joinToString(separator = ",") + "}"
     }
 
@@ -822,7 +833,8 @@ internal data class PermissionGrant(
     val appGroup: String? = null,
     val resourceScope: List<String>,
     val expiry: String? = null,
-    val resourceExpiries: Map<String, String> = emptyMap(),
+    /** Missing means no ceiling. An unreadable ceiling is retained for the exact subject. */
+    val resourceExpiries: Map<String, PolicyTermLimit> = emptyMap(),
 )
 
 /** One change of a device, with the signature of it. */
@@ -966,7 +978,14 @@ private fun decodeGrant(element: kotlinx.serialization.json.JsonElement): Permis
     val limits = if ("resourceExpiries" !in root) emptyMap() else {
         val obj = root["resourceExpiries"] as? JsonObject ?: return null
         if (obj.size > PermissionSyncWire.MAX_RESOURCES || obj.keys.any { !PermissionSyncWire.isName(it) }) return null
-        obj.keys.associateWith { name -> obj.text(name)?.takeIf { PermissionSyncWire.isMoment(it) && superagent.android.policy.PolicyExpiry.isInstant(it) } ?: "1970-01-01T00:00:00.000Z" }
+        obj.keys.associateWith { name ->
+            // The old Android cache wrote this exact value for malformed rows. It was never
+            // an authoritative deadline; preserve the denial without inventing a date.
+            val text = obj.text(name)?.takeIf {
+                it != LEGACY_UNKNOWN_RESOURCE_TERM && PermissionSyncWire.isMoment(it) && PolicyExpiry.isInstant(it)
+            }
+            if (text == null) PolicyTermLimit.Unknown else PolicyTermLimit.Until(text)
+        }
     }
     return PermissionGrant(
         resourceExpiries = limits,
@@ -977,6 +996,8 @@ private fun decodeGrant(element: kotlinx.serialization.json.JsonElement): Permis
         expiry = root.text("expiry"),
     )
 }
+
+private const val LEGACY_UNKNOWN_RESOURCE_TERM = "1970-01-01T00:00:00.000Z"
 
 /** The text of a field, or null when the field is not a text. */
 private fun JsonObject.text(name: String): String? {

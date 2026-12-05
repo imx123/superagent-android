@@ -1,6 +1,10 @@
 package superagent.android.nativecapability
 
 import android.app.Notification
+import android.os.Build
+import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
 
@@ -22,6 +26,8 @@ internal object HostNotificationListenerState {
     @Volatile internal var service: HostNotificationListenerService? = null
     private val lock = Any()
     private val listeners = mutableListOf<() -> Unit>()
+    private val snapshotLock = Any()
+    private var revision = 0L
 
     internal fun onConnected() = change(NotificationListenerStatus.CONNECTED)
 
@@ -29,12 +35,22 @@ internal object HostNotificationListenerState {
 
     internal fun onUnbound() = change(NotificationListenerStatus.UNBOUND)
 
-    /** One digest was recorded, so the screen of the native tools may redraw. */
-    internal fun onDigest() = notifyChanged()
+    fun snapshotRevision(): Long = synchronized(snapshotLock) { revision }
 
-    /** Forgets every digest, for example when the user takes the grant back. */
+    /** An async read may finish after a package was removed or the listener disconnected. */
+    fun recordDigest(asOf: Long, digest: NotificationDigest, selected: Set<String>) {
+        val changed = synchronized(snapshotLock) {
+            asOf == revision && status == NotificationListenerStatus.CONNECTED && buffer.offer(digest, selected)
+        }
+        if (changed) notifyChanged()
+    }
+
+    /** Forgets every digest and invalidates already queued snapshot reads. */
     fun clear() {
-        buffer.clear()
+        synchronized(snapshotLock) {
+            revision++
+            buffer.clear()
+        }
         notifyChanged()
     }
 
@@ -67,9 +83,10 @@ internal object HostNotificationListenerState {
  */
 class HostNotificationListenerService : NotificationListenerService() {
 
-    private var source: ExternalNoticeSource? = null
+    @Volatile private var source: ExternalNoticeSource? = null
+    @Volatile private var snapshotLane: ThreadPoolExecutor? = null
 
-    internal fun cancelExternal(pkg: String?) { source?.cancelPackage(pkg) }
+    internal fun refreshExternalGrants() { source?.refreshGrants() }
 
     override fun onListenerConnected() {
         super.onListenerConnected()
@@ -77,11 +94,26 @@ class HostNotificationListenerService : NotificationListenerService() {
         HostNotificationListenerState.onConnected()
         source?.close()
         source = ExternalNoticeSource(applicationContext)
-        runCatching { activeNotifications }.getOrNull()?.forEach(::rememberSnapshot)
+        snapshotLane?.shutdownNow()
+        val lane = ThreadPoolExecutor(1, 1, 5L, TimeUnit.SECONDS, ArrayBlockingQueue<Runnable>(16),
+            ThreadPoolExecutor.DiscardPolicy())
+        snapshotLane = lane
+        val revision = HostNotificationListenerState.snapshotRevision()
+        lane.execute {
+            // Only the manual snapshot sees active notices on attach; no backfill of outbound events.
+            runCatching {
+                val selected = NativeCapabilityStore(applicationContext).notificationPackages()
+                activeNotifications.orEmpty().asSequence().filter { it.packageName in selected &&
+                    it.user == android.os.Process.myUserHandle() }
+                    .sortedBy { it.postTime }.toList().takeLast(HostNotificationListenerState.buffer.capacity)
+                    .forEach { if (snapshotLane === lane) rememberSnapshot(it, selected, revision) }
+            }
+        }
     }
 
     override fun onListenerDisconnected() {
         source?.close(); source = null
+        snapshotLane?.shutdownNow(); snapshotLane = null
         super.onListenerDisconnected()
         // The platform dropped the binding, for example because the user took the grant back.
         HostNotificationListenerState.service = null
@@ -91,6 +123,7 @@ class HostNotificationListenerService : NotificationListenerService() {
 
     override fun onDestroy() {
         source?.close(); source = null
+        snapshotLane?.shutdownNow(); snapshotLane = null
         HostNotificationListenerState.service = null
         HostNotificationListenerState.onUnbound()
         HostNotificationListenerState.clear()
@@ -100,16 +133,25 @@ class HostNotificationListenerService : NotificationListenerService() {
     override fun onNotificationPosted(sbn: StatusBarNotification?) {
         val notification = sbn ?: return
         // A grant made in this profile does not name the same package in another Android user/work profile.
-        if (notification.user == android.os.Process.myUserHandle()) {
-            source?.posted(notification.packageName, notification.key, notification.postTime,
-                (notification.notification.flags and Notification.FLAG_GROUP_SUMMARY) != 0)
+        if (notification.user != android.os.Process.myUserHandle()) return
+        val facts = PostedNoticeFacts.capture(notification.packageName, notification.key, notification.postTime) ?: return
+        source?.posted(facts, (notification.notification.flags and Notification.FLAG_GROUP_SUMMARY) != 0)
+        val lane = snapshotLane ?: return
+        val revision = HostNotificationListenerState.snapshotRevision()
+        lane.execute {
+            runCatching {
+                val selected = NativeCapabilityStore(applicationContext).notificationPackages()
+                if (facts.packageName !in selected || snapshotLane !== lane) return@runCatching
+                val active = getActiveNotifications(arrayOf(facts.key)).singleOrNull()?.takeIf {
+                    it.packageName == facts.packageName && it.postTime == facts.at &&
+                        it.user == android.os.Process.myUserHandle()
+                } ?: return@runCatching
+                if (snapshotLane === lane) rememberSnapshot(active, selected, revision)
+            }
         }
-        rememberSnapshot(notification)
     }
 
-    private fun rememberSnapshot(notification: StatusBarNotification) {
-        val store = NativeCapabilityStore(applicationContext)
-        val selected = store.notificationPackages()
+    private fun rememberSnapshot(notification: StatusBarNotification, selected: Set<String>, revision: Long) {
         if (!HostNotificationListenerState.buffer.accepts(notification.packageName, selected)) return
         val digest = NotificationDigest(
             packageName = notification.packageName,
@@ -119,9 +161,7 @@ class HostNotificationListenerService : NotificationListenerService() {
             // Only the fact that a text exists is read. The text itself is never read.
             hasText = notification.notification?.extras?.containsKey(Notification.EXTRA_TEXT) == true,
         )
-        if (HostNotificationListenerState.buffer.offer(digest, selected)) {
-            HostNotificationListenerState.onDigest()
-        }
+        HostNotificationListenerState.recordDigest(revision, digest, selected)
     }
 
     internal fun activeExternalNotice(notice: ExternalNotice): StatusBarNotification? = runCatching {
@@ -137,14 +177,18 @@ class HostNotificationListenerService : NotificationListenerService() {
 
     /** Read text only for an exact still-active notice and only from its public/redacted projection. */
     internal fun externalPublicContent(notice: ExternalNotice, mode: NoticeMode): NoticeContent? {
+        // The channel/ranking lock-screen override used below is unavailable on API 24–30.
+        // Never treat an older device's raw/private notification as publicly ranked.
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return null
         if (mode < NoticeMode.Title) return null
         return runCatching {
             val live = activeExternalNotice(notice) ?: return null
             val ranking = Ranking()
             if (!currentRanking.getRanking(live.key, ranking)) return null
             val raw = live.notification
+            val lockscreenVisibility = ranking.lockscreenVisibilityOverride
             if (raw.visibility == Notification.VISIBILITY_SECRET ||
-                ranking.lockscreenVisibilityOverride == Notification.VISIBILITY_SECRET ||
+                lockscreenVisibility == Notification.VISIBILITY_SECRET ||
                 raw.category in setOf(Notification.CATEGORY_SYSTEM, Notification.CATEGORY_SERVICE,
                     Notification.CATEGORY_STATUS, Notification.CATEGORY_ERROR)) return null
             val app = packageManager.getApplicationInfo(notice.packageName, 0)
@@ -153,7 +197,7 @@ class HostNotificationListenerService : NotificationListenerService() {
             val publicView = raw.publicVersion?.takeUnless { it.visibility == Notification.VISIBILITY_SECRET }
                 ?: raw.takeIf {
                     raw.publicVersion == null && raw.visibility == Notification.VISIBILITY_PUBLIC &&
-                        ranking.lockscreenVisibilityOverride != Notification.VISIBILITY_PRIVATE
+                        lockscreenVisibility != Notification.VISIBILITY_PRIVATE
                 } ?: return null
             val extras = publicView.extras ?: return null
             val title = extras.getCharSequence(Notification.EXTRA_TITLE)
@@ -181,7 +225,7 @@ class HostNotificationListenerService : NotificationListenerService() {
     override fun onNotificationRemoved(sbn: StatusBarNotification?) {
         // Keep a previously shown manual digest, but never transmit a removed notification's text.
         if (sbn != null && sbn.user == android.os.Process.myUserHandle()) {
-            externalId(sbn)?.let { source?.cancelEvent(it) }
+            PostedNoticeFacts.capture(sbn.packageName,sbn.key,sbn.postTime)?.let { source?.cancelEvent(it) }
         }
     }
 }

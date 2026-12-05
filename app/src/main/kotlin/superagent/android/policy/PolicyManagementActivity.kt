@@ -215,8 +215,10 @@ class PolicyManagementActivity : TrialActivity() {
         title = entry.capability.wire + (entry.subject?.let { " · $it" } ?: ""),
         allowed = entry.decision.allowed,
         detail = "（${entry.decision.reason}，修订 ${entry.decision.revision ?: 0}，" +
-            "来源：${PolicyManagementModel.sourceLabel(entry)}）",
-        expiresAt = entry.change?.expiresAt,
+            "来源：${PolicyManagementModel.sourceLabel(entry)}）" +
+            (if (entry.decision.reason == PolicyReason.STORE_UNREADABLE && PolicyManagementModel.isLocalGrant(entry))
+                " · 有效期未知（不可用）" else ""),
+        expiresAt = entry.change?.expiresAt?.takeUnless { entry.decision.reason == PolicyReason.STORE_UNREADABLE },
     )
 
     /** One allow of this device that the user may take back, as the page shows it. */
@@ -233,12 +235,13 @@ class PolicyManagementActivity : TrialActivity() {
      * The state of the term of one allow, as a line and a word.
      *
      * A grant without a term is in force, a grant whose term is still to come is in force and a
-     * grant whose term is over is not. A term that cannot be read as an instant is over, exactly
-     * as the term itself says.
+     * grant whose term is over is not. An unreadable term remains unknown and unusable,
+     * rather than presenting it as a known past instant.
      */
     private fun termState(grant: PolicyLocalGrant): WorkState {
+        if (grant.termUnknown) return WorkState.Unconfirmed
         val expiresAt = grant.expiresAt ?: return WorkState.Live
-        val at = PolicyExpiry.millisOf(expiresAt) ?: return WorkState.Stopped
+        val at = PolicyExpiry.millisOf(expiresAt) ?: return WorkState.Unconfirmed
         return if (PolicyClock.system().nowMillis() < at) WorkState.Live else WorkState.Stopped
     }
 
@@ -354,7 +357,11 @@ class PolicyManagementActivity : TrialActivity() {
             )
             status = describe(
                 outcome,
-                if (expiresAt == null) "已取消有效期，该允许恢复为永久" else "已设置有效期至 $expiresAt",
+                when {
+                    expiresAt == null && grant.termUnknown -> "已取消本机有效期；控制面限制尚不明确，仍不可用"
+                    expiresAt == null -> "已取消本机有效期"
+                    else -> "已设置本机有效期至 $expiresAt"
+                },
             )
             refresh()
         }
@@ -733,7 +740,11 @@ private data class PolicyGrantPage(
     val state: WorkState,
 ) {
     /** The word of the state of the term, beside the line that draws it. */
-    val word: String get() = if (state == WorkState.Live) "有效" else "已到期"
+    val word: String get() = when (state) {
+        WorkState.Live -> "有效"
+        WorkState.Unconfirmed -> "未知 · 不可用"
+        else -> "已到期"
+    }
 }
 
 /**
@@ -1212,14 +1223,7 @@ private fun GrantLines(grants: List<PolicySyncGrantLine>) {
         return
     }
     grants.forEach { grant ->
-        val parts = ArrayList<String>()
-        parts += grant.capability
-        if (grant.app != null) parts += "app=${grant.app}"
-        if (grant.appGroup != null) parts += "appGroup=${grant.appGroup}"
-        parts += "资源=" + (if (grant.resources.isEmpty()) "（空）" else grant.resources.joinToString(separator = ","))
-        if (grant.expiry != null) parts += "到期=${grant.expiry}"
-        grant.resourceExpiries.forEach { (resource, term) -> parts += "$resource：至 $term" }
-        TrialNote(parts.joinToString(separator = " · "), Modifier.padding(start = 12.dp))
+        TrialNote(PolicyManagementModel.grantLine(grant), Modifier.padding(start = 12.dp))
     }
 }
 

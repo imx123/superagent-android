@@ -299,7 +299,7 @@ private class PhonePairController(private val context: Context) {
                                         demand(SystemClock.elapsedRealtime() < deadline, "expired")
                                         demand(store.read() == before, "changed")
                                         demand(MemoryInstallationStore.open(context).read() == install && signer.keyId() == install.keyId, "installation")
-                                        store.write(grant)
+                                        store.write(grant, rePair = true)
                                         NodeConnectionHost.requestPause(context)
                                         saved = grant.endpoint
                                         say("已配对。返回任务页即可使用；断网不需要重新配对。", alarm = false)

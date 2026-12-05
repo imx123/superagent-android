@@ -1,6 +1,7 @@
 package superagent.android.nativecapability
 
 import android.content.Context
+import android.os.Build
 import android.os.SystemClock
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
@@ -18,6 +19,7 @@ import superagent.android.phone.PhoneSources
 import java.io.IOException
 import java.util.UUID
 import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 
@@ -44,56 +46,110 @@ internal class NoticeGrants(context: Context) {
     fun modes(scope: String?): Map<String,NoticeMode> = selected(scope).mapNotNull { pkg ->
         grant(scope,pkg)?.mode?.let { pkg to it }
     }.toMap()
-    fun hasAnyFor(pkg: String): Boolean = prefs.contains("app:$pkg")
-    fun forgetAll() {
-        prefs.edit().clear().commit()
-        HostNotificationListenerState.service?.cancelExternal(null)
+
+    fun forgetAll(): Boolean {
+        val committed = prefs.edit().clear().commit()
+        HostNotificationListenerState.service?.refreshExternalGrants()
+        return committed
     }
-    fun change(expected: String?, pkg: String, mode: NoticeMode): Boolean {
+    fun change(expected: String?, pkg: String, mode: NoticeMode): Boolean = NodeEnrollmentMutation.run {
         val enable = mode != NoticeMode.Off
         if (expected == null || scope() != expected || pkg == app.packageName ||
-            (enable && !PhoneSources(app).listenerAllowed())) return false
+            (enable && !PhoneSources(app).listenerAllowed())) return@run false
         val edit = prefs.edit()
         if (prefs.getString("scope",null) != expected) edit.clear()
         if (enable) edit.putString("app:$pkg", NoticeGrant(System.currentTimeMillis(),UUID.randomUUID().toString(),mode).encode())
         else edit.remove("app:$pkg")
         val result = edit.putString("scope", expected).commit()
-        HostNotificationListenerState.service?.cancelExternal(pkg)
-        return result
+        HostNotificationListenerState.service?.refreshExternalGrants()
+        result
     }
 }
 
 internal class ExternalNoticeSource(context: Context) : AutoCloseable {
     private val app = context.applicationContext
-    private val grants = NoticeGrants(app)
+    // This lazy is only opened by the single background lane, never by the platform callback.
+    private val grants by lazy { NoticeGrants(app) }
     private val rate = NoticeRateGate()
     private val queue = ThreadPoolExecutor(1, 1, 5L, TimeUnit.SECONDS, ArrayBlockingQueue<Runnable>(16),
-        ThreadPoolExecutor.DiscardPolicy())
+        ThreadPoolExecutor.AbortPolicy())
     private val guard = Any()
-    @Volatile private var closed = false
+    private var closed = false
+    private val admission = NoticeAdmission()
+    private class Work(val facts: PostedNoticeFacts, val revision: Long)
+    private val pending = mutableMapOf<PostedNoticeFacts, Work>()
     private var inFlight: okhttp3.Call? = null
-    private var activePackage: String? = null
-    private var activeContentEvent: String? = null
-    fun cancelEvent(id: String) { synchronized(guard) { if (activeContentEvent == id) inFlight?.cancel() } }
-    fun cancelPackage(pkg: String?) { synchronized(guard) { if (pkg == null || pkg == activePackage) inFlight?.cancel() } }
+    private var flight: Work? = null
 
-    /** Called for live events only. Never called when populating local snapshot history on listener reconnect. */
-    fun posted(pkg: String, rawKey: String?, at: Long, summary: Boolean) {
-        if (closed || !grants.hasAnyFor(pkg) || summary || pkg == app.packageName) return
-        val notice = ExternalNotice.create(pkg, app.packageName, rawKey, at, summary) ?: return
-        val scope = grants.scope() ?: return
-        val grant = grants.grant(scope, pkg) ?: return
-        if (at < grant.since) return
-        if (!rate.take(SystemClock.elapsedRealtime())) return
-        queue.execute {
-            val allowed = { !closed && notice.isFresh(System.currentTimeMillis()) && HostNotificationListenerState.status == NotificationListenerStatus.CONNECTED &&
-                grants.scope() == scope && grants.grant(scope,pkg) == grant && PhoneSources(app).listenerAllowed() }
-            val latest = LatestNoticePolicy()
-            runCatching { deliverNotice(allowed, { post(scope, notice, grant.mode, latest, allowed) }, Thread::sleep) }
+    init { refreshGrants() }
+
+    // Revocation takes effect first, even if a previous call is blocked in network I/O.
+    fun refreshGrants() {
+        val interrupted = synchronized(guard) {
+            if (closed) return
+            val revision = admission.invalidate()
+            pending.clear()
+            queue.queue.clear() // Bounded to 16 commands.
+            queue.execute {
+                runCatching {
+                    val packages = grants.selected(grants.scope())
+                    synchronized(guard) { if (!closed) admission.publish(revision, packages) }
+                }
+            }
+            inFlight
+        }
+        interrupted?.cancel()
+    }
+
+    fun cancelEvent(facts: PostedNoticeFacts) {
+        val interrupted = synchronized(guard) {
+            val removed = pending.remove(facts)
+            inFlight.takeIf { removed != null && flight === removed }
+        }
+        interrupted?.cancel()
+    }
+
+    /** Platform callback: copy bounded metadata and admit it, without preferences, file, Binder, or key work. */
+    fun posted(facts: PostedNoticeFacts, summary: Boolean) {
+        if (summary || facts.packageName == app.packageName) return
+        synchronized(guard) {
+            if (closed || pending.size >= 16 || pending.containsKey(facts)) return
+            val revision = admission.forPackage(facts.packageName) ?: return
+            if (!rate.take(SystemClock.elapsedRealtime())) return
+            val work = Work(facts, revision)
+            pending[facts] = work
+            try {
+                queue.execute {
+                    try { runCatching { deliver(work) } }
+                    finally { synchronized(guard) { if (pending[facts] === work) pending.remove(facts) } }
+                }
+            } catch (_: RejectedExecutionException) {
+                pending.remove(facts)
+            }
         }
     }
 
-    private fun post(scope: String, notice: ExternalNotice, mode: NoticeMode, latest: LatestNoticePolicy, allowed: () -> Boolean): Int {
+    private fun current(work: Work) = !closed && pending[work.facts] === work &&
+        admission.forPackage(work.facts.packageName) == work.revision
+
+    private fun deliver(work: Work) {
+        if (!synchronized(guard) { current(work) }) return
+        val facts = work.facts
+        val notice = ExternalNotice.create(facts.packageName, app.packageName, facts.key, facts.at, false) ?: return
+        val scope = grants.scope() ?: return
+        val grant = grants.grant(scope, facts.packageName) ?: return
+        if (facts.at < grant.since) return
+        val allowed = {
+            synchronized(guard) { current(work) } && notice.isFresh(System.currentTimeMillis()) &&
+                HostNotificationListenerState.status == NotificationListenerStatus.CONNECTED &&
+                grants.scope() == scope && grants.grant(scope,facts.packageName) == grant && PhoneSources(app).listenerAllowed()
+        }
+        val latest = LatestNoticePolicy()
+        deliverNotice(allowed, { post(work, scope, notice, grant.mode, latest, allowed) }, Thread::sleep)
+    }
+
+    private fun post(work: Work, scope: String, notice: ExternalNotice, mode: NoticeMode,
+        latest: LatestNoticePolicy, allowed: () -> Boolean): Int {
         val enroll = NodeCredentialStore(app).read() ?: return 403
         val ins = MemoryInstallationStore.open(app).read() ?: return 403
         if (!grants.recipientMatches(scope,enroll,ins)) return 403
@@ -116,11 +172,11 @@ internal class ExternalNoticeSource(context: Context) : AutoCloseable {
                 .header("Authorization","Bearer "+enroll.credential).header("Cache-Control","no-store")
             fun send(request: Request, content: Boolean, handle: (okhttp3.Response) -> Int): Int {
                 val call = client.newCall(request)
+                if (!allowed()) return 403
                 synchronized(guard) {
-                    if (!allowed()) return 403
+                    if (!current(work)) return 403
                     inFlight = call
-                    activePackage = notice.packageName
-                    activeContentEvent = notice.eventId.takeIf { content }
+                    flight = work
                 }
                 if (content && HostNotificationListenerState.service?.activeExternalNotice(notice) == null) return 403
                 return call.execute().use(handle)
@@ -140,7 +196,7 @@ internal class ExternalNoticeSource(context: Context) : AutoCloseable {
             val serverMode = policy ?: return if (policyStatus == 429 || policyStatus in 500..599) policyStatus else 403
             val limit = latest.limit(serverMode) ?: return 403
             if (!allowed()) return 403
-            val permitted = mode.intersect(limit)
+            val permitted = noticeModeForSdk(Build.VERSION.SDK_INT, mode.intersect(limit))
             val content = if (permitted >= NoticeMode.Title)
                 HostNotificationListenerState.service?.externalPublicContent(notice,permitted) else null
             if (!allowed()) return 403
@@ -150,14 +206,20 @@ internal class ExternalNoticeSource(context: Context) : AutoCloseable {
             return send(request,content != null) { it.code }
         } catch (_: IOException) { return 0 }
         finally {
-            synchronized(guard) { inFlight = null; activePackage = null; activeContentEvent = null }
+            synchronized(guard) { inFlight = null; flight = null }
             client.connectionPool.evictAll()
             client.dispatcher.executorService.shutdown()
         }
     }
 
     override fun close() {
-        synchronized(guard) { closed = true; inFlight?.cancel() }
+        val interrupted = synchronized(guard) {
+            closed = true
+            admission.invalidate()
+            pending.clear()
+            inFlight
+        }
+        interrupted?.cancel()
         queue.shutdownNow()
     }
 }

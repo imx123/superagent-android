@@ -240,6 +240,15 @@ internal class PolicyStore(
         capability: PolicyCapability,
         expiresAt: String?,
         subject: String? = null,
+    ): PolicyTermLimitOutcome = limitByControlPlane(
+        session, capability, expiresAt?.let { PolicyTermLimit.Until(it) } ?: PolicyTermLimit.Absent, subject,
+    )
+
+    fun limitByControlPlane(
+        session: PolicySessionKey,
+        capability: PolicyCapability,
+        term: PolicyTermLimit,
+        subject: String? = null,
     ): PolicyTermLimitOutcome {
         if (session.namespace != PolicySessionNamespace.CANONICAL) {
             return PolicyTermLimitOutcome.Refused(PolicyTermLimitRefusal.NOT_A_CANONICAL_SESSION)
@@ -247,7 +256,7 @@ internal class PolicyStore(
         val writer = limitLog
             ?: return PolicyTermLimitOutcome.Refused(PolicyTermLimitRefusal.STORE_UNWRITABLE)
         return synchronized(lock) {
-            writer.put(session, capability, expiresAt, PolicyExpiry.format(clock.nowMillis()), subject)
+            writer.putTerm(session, capability, term, PolicyExpiry.format(clock.nowMillis()), subject)
         }
     }
 

@@ -14,6 +14,9 @@ import superagent.android.policy.PolicyChange
 import superagent.android.policy.PolicyChangeRequest
 import superagent.android.policy.PolicyEffect
 import superagent.android.policy.PolicySessionKey
+import superagent.android.policy.PolicyTermLimit
+import superagent.android.policy.PolicyTermLimitOutcome
+import superagent.android.policy.PolicyTermLimitRefusal
 
 /**
  * The client of the permission sync, driven with a script instead of a control plane.
@@ -454,6 +457,43 @@ class PermissionSyncClientTest {
     }
 
     @Test
+    fun blockedTermWriteDoesNotAckPullAndStillSendsCausalRestrictivePrefix() {
+        val unverifiedSubject = "mcp__a__blocked"
+        val pendingExpansion = change(revision = 2, subject = "mcp__x__allowed")
+        worker.owned += "worker-1"
+        policy.changes += exactRevoke(revision = 1, subject = "mcp__x__revoked")
+        policy.changes += pendingExpansion
+        policy.termWriteBlocked = unverifiedSubject
+        val revision = 8L
+        val response = pullResponse(revision = revision, exactResourceRevoke = true, scopes = listOf(
+            PermissionScopeView(
+                scopeKey = "canonical:worker-1",
+                scope = PermissionScope.Canonical("worker-1"),
+                revision = revision,
+                effective = listOf(PermissionGrant("tool", resourceScope = listOf(unverifiedSubject),
+                    resourceExpiries = mapOf(unverifiedSubject to PolicyTermLimit.Unknown))),
+            ),
+        )).copy(exactResourceExpiry = true)
+        transport.pullAnswer = PermissionSyncAnswer.Ok(response)
+        val client = client()
+        client.runRound()
+
+        assertEquals(0L, store.pullCursor())
+        assertEquals("term-limit:store-unwritable", client.state().code)
+        assertTrue(store.scopeViews().isEmpty())
+        assertEquals(listOf(PermissionOperation.REVOKE_RESOURCE), transport.pushes.single().map { it.record.operation })
+        assertTrue(store.pending().any { it.record.operation == PermissionOperation.EXPAND })
+
+        policy.termWriteBlocked = null
+        client.runRound()
+        assertEquals(revision, store.pullCursor())
+        assertEquals(response.scopes, store.scopeViews())
+        // This round retries the unsettled restrictive operation; only a real server
+        // receipt allows a later sequence through, not a partial pull's local cursor.
+        assertEquals(listOf(PermissionOperation.REVOKE_RESOURCE), transport.pushes.last().map { it.record.operation })
+    }
+
+    @Test
     fun anExactRevokeOfTheUserIsSentToAControlPlaneThatDeclaredTheOperation() {
         val change = exactRevoke(revision = 1, subject = "mcp__x__y")
         policy.changes += change
@@ -735,6 +775,14 @@ class PermissionSyncClientTest {
             }
             return subjects.toList()
         }
+
+        var termWriteBlocked: String? = null
+
+        override fun limitExpiryByControlPlane(session: PolicySessionKey, capability: PolicyCapability,
+            term: PolicyTermLimit, subject: String?): PolicyTermLimitOutcome =
+            if (subject != null && subject == termWriteBlocked) {
+                PolicyTermLimitOutcome.Refused(PolicyTermLimitRefusal.STORE_UNWRITABLE)
+            } else PolicyTermLimitOutcome.Unchanged
 
         override fun revokeByControlPlane(
             session: PolicySessionKey,

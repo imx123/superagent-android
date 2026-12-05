@@ -350,6 +350,86 @@ class PolicyExpiryTest {
         assertTrue(reopen().decide(sessionA,PolicyCapability.PHONE_USE,token).allowed)
     }
 
+    @Test
+    fun physicallyTornLegacyAppendGuardsOnlyTheNamedResourceThenRepairsAtomically() {
+        val file = File(folder.root, "limit-journal")
+        val first = FilePolicyTermLimitLog(file)
+        first.put(sessionA, PolicyCapability.TOOL, end, start, "first")
+        first.put(sessionA, PolicyCapability.TOOL, end, start, "second")
+        file.appendText("""{"session":"canonical:worker-1","capability":"tool","subject":"first","expiresAt":"2026-01-0""")
+        val reopened = FilePolicyTermLimitLog(file)
+        assertEquals(PolicyTermLimit.Unknown, reopened.subjectLimitOf(sessionA, PolicyCapability.TOOL, "first"))
+        assertEquals(PolicyTermLimit.Until(end), reopened.subjectLimitOf(sessionA, PolicyCapability.TOOL, "second"))
+        assertEquals(PolicyTermLimit.Absent, reopened.subjectLimitOf(sessionB, PolicyCapability.TOOL, "first"))
+        assertEquals(PolicyTermLimit.Absent, reopened.limitOf(sessionA, PolicyCapability.PHONE_USE))
+
+        // Recover even though the authoritative deadline equals a previous committed value.
+        assertEquals(PolicyTermLimitOutcome.Unchanged, reopened.put(sessionA, PolicyCapability.TOOL, end, start, "first"))
+        assertTrue(file.readText().endsWith("\n"))
+        assertFalse(file.readText().contains("uncertainLegacyAppend"))
+        File(file.path + ".staging").writeText("a failed replacement must not be read")
+        assertEquals(PolicyTermLimit.Until(end), FilePolicyTermLimitLog(file).subjectLimitOf(sessionA, PolicyCapability.TOOL, "first"))
+        assertEquals(PolicyTermLimit.Until(end), FilePolicyTermLimitLog(file).subjectLimitOf(sessionA, PolicyCapability.TOOL, "second"))
+    }
+
+    @Test
+    fun ambiguousPhysicalTailRemainsGuardedUntilEachCompatibleKeyIsObserved() {
+        val file = File(folder.root, "unknown-resource-journal")
+        file.writeText("""{"session":"canonical:worker-1","capability":"tool","subject":"folder/""")
+        val log = FilePolicyTermLimitLog(file)
+        assertEquals(PolicyTermLimit.Unknown, log.subjectLimitOf(sessionA, PolicyCapability.TOOL, "folder/a"))
+        assertEquals(PolicyTermLimit.Absent, log.subjectLimitOf(sessionA, PolicyCapability.TOOL, "other"))
+        log.put(sessionA, PolicyCapability.TOOL, null, start, "folder/a")
+        val reopen = FilePolicyTermLimitLog(file)
+        assertEquals(PolicyTermLimit.Absent, reopen.subjectLimitOf(sessionA, PolicyCapability.TOOL, "folder/a"))
+        assertEquals(PolicyTermLimit.Unknown, reopen.subjectLimitOf(sessionA, PolicyCapability.TOOL, "folder/b"))
+        assertEquals(PolicyTermLimit.Absent, reopen.subjectLimitOf(sessionB, PolicyCapability.TOOL, "folder/b"))
+    }
+
+    @Test
+    fun fullyWrittenCorruptionIsNotDiscardedAsATornTailAndIoHasItsOwnReason() {
+        val file = File(folder.root, "corrupt-journal")
+        val good = FilePolicyTermLimitLog(file)
+        good.put(sessionA, PolicyCapability.TOOL, end, start, "first")
+        file.appendText("{broken}\n")
+        val original = file.readText()
+        assertEquals(PolicyTermLimit.Unknown, good.subjectLimitOf(sessionA, PolicyCapability.TOOL, "first"))
+        assertEquals(PolicyTermLimitOutcome.Refused(PolicyTermLimitRefusal.STORE_CORRUPT),
+            good.put(sessionA, PolicyCapability.TOOL, null, start, "first"))
+        assertEquals(original, file.readText())
+        val directory = FilePolicyTermLimitLog(folder.newFolder("not-a-file"))
+        assertEquals(PolicyTermLimitOutcome.Refused(PolicyTermLimitRefusal.STORE_UNREADABLE),
+            directory.put(sessionA, PolicyCapability.TOOL, end, start, "first"))
+    }
+
+    @Test
+    fun sessionCapabilityAndResourceAreTypedAndRejectInjectedNulAtWriteAndRead() {
+        val file = File(folder.root, "typed-journal")
+        val log = FilePolicyTermLimitLog(file)
+        log.put(sessionA, PolicyCapability.TOOL, end, start, "cols:status|draft")
+        log.put(sessionA, PolicyCapability.PHONE_USE, end, start, "cols:status|draft")
+        assertEquals(PolicyTermLimitOutcome.Refused(PolicyTermLimitRefusal.SUBJECT_INVALID),
+            log.put(sessionA, PolicyCapability.TOOL, null, start, "cols:status\u0000draft"))
+        assertEquals(PolicyTermLimit.Unknown, log.subjectLimitOf(sessionA, PolicyCapability.TOOL, "cols:status\u0000draft"))
+        assertEquals(PolicyTermLimit.Until(end), log.subjectLimitOf(sessionA, PolicyCapability.TOOL, "cols:status|draft"))
+        log.put(sessionA, PolicyCapability.TOOL, null, start, "cols:status|draft")
+        assertEquals(PolicyTermLimit.Until(end), FilePolicyTermLimitLog(file).subjectLimitOf(sessionA, PolicyCapability.PHONE_USE, "cols:status|draft"))
+        file.appendText("""{"session":"canonical:worker-1","capability":"tool","subject":"cols\u0000status","expiresAt":null,"at":"$start"}""" + "\n")
+        assertEquals(PolicyTermLimitOutcome.Refused(PolicyTermLimitRefusal.STORE_CORRUPT),
+            log.put(sessionA, PolicyCapability.TOOL, null, start, "cols:status|draft"))
+    }
+
+    @Test
+    fun legacySyntheticEpochAndNewUnknownBothSurviveReopenAsRestrictionsNotPastDates() {
+        val file = File(folder.root, "unknown-term-journal")
+        file.writeText("""{"session":"canonical:worker-1","capability":"tool","subject":"first","expiresAt":"1970-01-01T00:00:00.000Z","at":"$start"}""" + "\n")
+        val log = FilePolicyTermLimitLog(file)
+        assertEquals(PolicyTermLimit.Unknown, log.subjectLimitOf(sessionA, PolicyCapability.TOOL, "first"))
+        assertEquals(PolicyTermLimitOutcome.Stricter,
+            log.putTerm(sessionA, PolicyCapability.TOOL, PolicyTermLimit.Unknown, start, "second"))
+        assertEquals(PolicyTermLimit.Unknown, FilePolicyTermLimitLog(file).subjectLimitOf(sessionA, PolicyCapability.TOOL, "second"))
+    }
+
     // --------------------------------------------------------------- the screen
 
     @Test

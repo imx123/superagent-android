@@ -48,7 +48,8 @@ internal object AgentResourceTools {
     val fileWriteNames = ops.filter { it.id.startsWith("selected_") && it.write }.map { it.qualified }.toSet()
     val names: Set<String> = ops.map { it.qualified }.toSet()
     fun fileReadConsentScope(context: Context): List<String> = fileScope(context,false)
-    fun fileWriteConsentScope(context: Context): List<String> = fileScope(context,true)
+    fun fileWriteConsentScope(context: Context): List<String> =
+        if (SafPatchPlatform.supportsWriteOnDevice()) fileScope(context, true) else emptyList()
     fun calendarWriteConsentScope(context: Context): Long {
         val c = NativeCapabilityStore(context)
         return c.selectedCalendarId.takeIf { it > 0 && c.writableCalendar == it && DeviceCalendarStore(context).hasWritePermission() } ?: 0L
@@ -66,11 +67,12 @@ internal object AgentResourceTools {
         val canWriteCal=calendarWriteConsentScope(app)
         val docs=SelectedResourceStore(app)
         val selected=scope.selectedResourceUris().associateBy(DocumentBytes::id)
+        val canWriteFiles = SafPatchPlatform.supportsWriteOnDevice()
         val writeIds=fileWriteConsentScope(app).toSet()
         val readIds=fileReadConsentScope(app).toSet()
         val files=AgentDocumentContent(app)
         val cal=DeviceCalendarStore(app)
-        return ops.map { op ->
+        return ops.filter { it.id != "selected_file_patch" || canWriteFiles }.map { op ->
             var bound:String?=null
             fun run(sid: String,json: String):String {
                 fun live()=sid==bound && isEnabled() && isToolGranted(sid,op.qualified)
@@ -148,6 +150,7 @@ internal object AgentResourceTools {
                         }.toString()
                     }
                     "selected_file_patch" -> {
+                        if (!SafPatchPlatform.supportsWriteOnDevice()) return status("safe-positional-write-unavailable")
                         val uri = file(true) ?: error("scope")
                         val content = arg("content")
                         val data = when (arg("encoding")) {

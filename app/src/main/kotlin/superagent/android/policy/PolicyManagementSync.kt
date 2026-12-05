@@ -62,7 +62,7 @@ internal data class PolicySyncGrantLine(
     val appGroup: String?,
     /** The expiry exactly as the control plane wrote it. This screen reads it and never acts on it. */
     val expiry: String?,
-    val resourceExpiries: Map<String,String> = emptyMap(),
+    val resourceExpiries: Map<String, PolicyTermLimit> = emptyMap(),
 )
 
 /** One permission object of the control plane, as this device knows it. */

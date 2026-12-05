@@ -567,18 +567,20 @@ private class NodeConnectionState(
             return false
         }
         val next = NodeEnrollment(endpoint, nodeId, credential, fingerprint)
-        val prior = runCatching { store.read() }.getOrNull()
-        try {
+        val result = try {
             store.write(next)
-            // Save alone must never run a Worker on new credentials or keep an old connection alive.
-            if (prior != next && (prior != null || NodeConnectionService.snapshot().running)) haltService()
         } catch (failure: Exception) {
             setStatus("提示：凭据保存失败（${failure.javaClass.simpleName}）。")
             return false
         }
+        // An actual trust change never leaves a Worker connected on the old credentials.
+        if (result == NodeEnrollmentWriteResult.Changed) haltService()
         bearerText = ""
         refreshCredentialState()
-        setStatus("状态：凭据已加密保存在本机")
+        setStatus(when (result) {
+            NodeEnrollmentWriteResult.Unchanged -> "状态：连接设置未更改，主动通知授权已保留"
+            NodeEnrollmentWriteResult.Changed -> "状态：凭据已加密保存在本机；如需主动通知，请重新授权来源"
+        })
         return true
     }
 

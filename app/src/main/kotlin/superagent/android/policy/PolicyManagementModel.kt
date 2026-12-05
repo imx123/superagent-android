@@ -25,6 +25,8 @@ internal data class PolicyLocalGrant(
     val changeId: String,
     /** When the grant runs out, or null when it never runs out. */
     val expiresAt: String? = null,
+    /** The local decision found an unreadable ceiling over this grant. */
+    val termUnknown: Boolean = false,
 )
 
 /** What became of one confirmed mutation of the screen. */
@@ -78,6 +80,7 @@ internal object PolicyManagementModel {
                 revision = change.revision,
                 changeId = change.changeId,
                 expiresAt = change.expiresAt,
+                termUnknown = entry.decision.reason == PolicyReason.STORE_UNREADABLE,
             )
         }
 
@@ -134,9 +137,10 @@ internal object PolicyManagementModel {
      * the user never has to guess whether a grant is still in force.
      */
     fun expiryState(grant: PolicyLocalGrant, clock: PolicyClock = PolicyClock.system()): String {
+        if (grant.termUnknown) return "有效期：未知（不可用）"
         val expiresAt = grant.expiresAt ?: return "有效期：永久（无到期时间）"
         val at = PolicyExpiry.millisOf(expiresAt)
-            ?: return "有效期：$expiresAt（无法读取为时间，按已到期处理）"
+            ?: return "有效期：未知（不可用）"
         return if (clock.nowMillis() < at) {
             "有效期：至 $expiresAt（仍在有效期内）"
         } else {
@@ -219,7 +223,13 @@ internal object PolicyManagementModel {
         if (grant.appGroup != null) parts += "appGroup=${grant.appGroup}"
         parts += "资源=" + (if (grant.resources.isEmpty()) "（空）" else grant.resources.joinToString(separator = ","))
         if (grant.expiry != null) parts += "到期=${grant.expiry}"
-        grant.resourceExpiries.forEach { (resource, term) -> parts += "$resource：至 $term" }
+        grant.resourceExpiries.forEach { (resource, term) ->
+            when (term) {
+                PolicyTermLimit.Absent -> Unit
+                PolicyTermLimit.Unknown -> parts += "$resource：有效期未知（不可用）"
+                is PolicyTermLimit.Until -> parts += "$resource：至 ${term.expiresAt}"
+            }
+        }
         return parts.joinToString(separator = " · ")
     }
 

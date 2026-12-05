@@ -129,18 +129,32 @@ internal class NodeCredentialStore(context: Context) {
         }
     }
 
-    /** Seals the enrollment and commits it with a single atomic rename. */
-    fun write(enrollment: NodeEnrollment) {
-        superagent.android.nativecapability.NoticeGrants(appContext).forgetAll()
-        val body = try {
-            seal(enrollment, obtainKey())
-        } catch (invalidated: KeyPermanentlyInvalidatedException) {
-            // The device key was invalidated, only a fresh one can seal the credential.
-            invalidateKey()
-            seal(enrollment, obtainKey())
+    /** Unchanged settings keep the existing authenticated seal and all grants bound to that trust. */
+    fun write(enrollment: NodeEnrollment, rePair: Boolean = false): NodeEnrollmentWriteResult =
+        NodeEnrollmentMutation.run {
+            val previous = try {
+                read()
+            } catch (_: NodeCredentialUnreadableException) {
+                // Recovering a credential we cannot authenticate is a fresh trust decision, not a no-op.
+                null
+            }
+            applyNodeEnrollmentWrite(previous, enrollment, rePair) {
+                val body = try {
+                    seal(enrollment, obtainKey())
+                } catch (_: KeyPermanentlyInvalidatedException) {
+                    // The device key was invalidated, only a fresh one can seal the credential.
+                    invalidateKey()
+                    seal(enrollment, obtainKey())
+                }
+                writeAtomically(body) {
+                    // Stage the replacement before revocation, then durably discard old grants before the new
+                    // destination can ever be read. If that revocation fails, keep the old enrollment file.
+                    if (!superagent.android.nativecapability.NoticeGrants(appContext).forgetAll()) {
+                        throw IOException("The previous notification grants could not be revoked")
+                    }
+                }
+            }
         }
-        writeAtomically(body)
-    }
 
     private fun seal(enrollment: NodeEnrollment, key: SecretKey): ByteArray {
         val header = headerText(enrollment.endpoint, enrollment.nodeId, enrollment.tlsFingerprint)
@@ -163,14 +177,16 @@ internal class NodeCredentialStore(context: Context) {
      * alias of this store is deleted, every other key of the app stays in place.
      */
     fun clear() {
-        superagent.android.nativecapability.NoticeGrants(appContext).forgetAll()
-        enrollmentFile.delete()
-        stagingFile.delete()
-        try {
-            val keyStore = loadKeyStore() ?: return
-            if (keyStore.containsAlias(KEY_ALIAS)) keyStore.deleteEntry(KEY_ALIAS)
-        } catch (failure: Exception) {
-            // The sealed bytes are gone, a leftover alias cannot decrypt anything.
+        NodeEnrollmentMutation.run {
+            superagent.android.nativecapability.NoticeGrants(appContext).forgetAll()
+            enrollmentFile.delete()
+            stagingFile.delete()
+            try {
+                val keyStore = loadKeyStore() ?: return@run
+                if (keyStore.containsAlias(KEY_ALIAS)) keyStore.deleteEntry(KEY_ALIAS)
+            } catch (_: Exception) {
+                // The sealed bytes are gone, a leftover alias cannot decrypt anything.
+            }
         }
     }
 
@@ -272,7 +288,7 @@ internal class NodeCredentialStore(context: Context) {
         null
     }
 
-    private fun writeAtomically(payload: ByteArray) {
+    private fun writeAtomically(payload: ByteArray, beforeCommit: () -> Unit) {
         stagingFile.delete()
         try {
             FileOutputStream(stagingFile).use { output ->
@@ -280,13 +296,10 @@ internal class NodeCredentialStore(context: Context) {
                 output.flush()
                 output.fd.sync()
             }
-        } catch (failure: IOException) {
+            beforeCommit()
+            if (!stagingFile.renameTo(enrollmentFile)) throw IOException("The enrollment file could not be committed")
+        } finally {
             stagingFile.delete()
-            throw failure
-        }
-        if (!stagingFile.renameTo(enrollmentFile)) {
-            stagingFile.delete()
-            throw IOException("The enrollment file could not be committed")
         }
     }
 
