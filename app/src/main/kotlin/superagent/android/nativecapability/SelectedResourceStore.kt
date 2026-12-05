@@ -26,19 +26,36 @@ internal class SelectedResourceStore(context: Context) {
      * as a persistable grant only when the picker said the grant may be persisted. The result
      * is the refusal, or null when the resource was kept.
      */
-    fun rememberFromPicker(uri: Uri, flags: Int): String? {
+    private val grants = appContext.getSharedPreferences("agent-selected-document-scopes", Context.MODE_PRIVATE)
+    fun rememberFromPicker(uri: Uri, flags: Int, requestWrite: Boolean = false): String? {
         val address = uri.toString()
-        if (!SelectedResourceRules.isContentUri(address)) return SelectedResourceRules.NOT_CONTENT
-        if ((flags and Intent.FLAG_GRANT_READ_URI_PERMISSION) == 0) return SelectedResourceRules.NOT_CONTENT
-        if ((flags and Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION) != 0) {
-            val taken = runCatching {
-                resolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            }.isSuccess
-            // The grant is kept only when the platform really persisted it. A transient grant
-            // of the picker is never written down as if it survived the process.
-            if (taken && !hasPersistedReadGrant(uri)) return SelectedResourceRules.NOT_CONTENT
-        }
-        return store.addResourceUri(address)
+        val read = Intent.FLAG_GRANT_READ_URI_PERMISSION
+        val write = Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+        val mode = if (requestWrite) read or write else read
+        if (!SelectedResourceRules.isContentUri(address) || address.any { it.isISOControl() } ||
+            (flags and mode) != mode || flags and Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION == 0 ||
+            requestWrite && !android.provider.DocumentsContract.isDocumentUri(appContext, uri) ||
+            (address !in store.selectedResourceUris() && SelectedResourceRules.uriRefusal(address, store.selectedResourceUris().size) != null))
+            return SelectedResourceRules.NOT_CONTENT
+        if (runCatching { resolver.takePersistableUriPermission(uri, mode) }.isFailure ||
+            !hasPersistedReadGrant(uri) || requestWrite && !hasOsWrite(uri)) return SelectedResourceRules.NOT_CONTENT
+        val refusal = store.addResourceUri(address)
+        if (refusal != null) return refusal
+        if (requestWrite) grants.edit().putBoolean(address,true).apply() else revokeWrite(uri)
+        return null
+    }
+
+    private fun hasOsWrite(uri: Uri): Boolean = runCatching {
+        resolver.persistedUriPermissions.any { it.uri == uri && it.isWritePermission }
+    }.getOrDefault(false)
+
+    fun allowed(uri: Uri, write: Boolean): Boolean =
+        uri.toString() in store.selectedResourceUris() && hasPersistedReadGrant(uri) &&
+        (!write || grants.getBoolean(uri.toString(), false) && hasOsWrite(uri))
+
+    fun revokeWrite(uri: Uri) {
+        grants.edit().remove(uri.toString()).apply()
+        if (hasOsWrite(uri)) runCatching { resolver.releasePersistableUriPermission(uri, Intent.FLAG_GRANT_WRITE_URI_PERMISSION) }
     }
 
     /** True when the platform still holds a persisted read grant for the address. */
@@ -57,6 +74,7 @@ internal class SelectedResourceStore(context: Context) {
             sizeBytes = metadata?.sizeBytes,
             mimeType = metadata?.mimeType,
             lastModifiedMillis = metadata?.lastModifiedMillis,
+            writable = uri != null && allowed(uri, true),
         )
     }
 
@@ -99,6 +117,7 @@ internal class SelectedResourceStore(context: Context) {
     /** Forgets one resource and gives the grant back to the platform. */
     fun forget(address: String) {
         val uri = runCatching { Uri.parse(address) }.getOrNull()
+        if (uri != null) revokeWrite(uri)
         if (uri != null && hasPersistedReadGrant(uri)) {
             runCatching { resolver.releasePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
         }

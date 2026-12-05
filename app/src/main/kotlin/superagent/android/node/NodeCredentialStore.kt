@@ -33,6 +33,9 @@ internal data class NodeEnrollment(
         get() = NodeEnrollmentMeta(endpoint, nodeId, tlsFingerprint)
 }
 
+/** The verified enrollment and an opaque identifier for this exact authenticated seal. */
+internal class VerifiedNodeEnrollment(val enrollment: NodeEnrollment, val epoch: String)
+
 /** The three states the local enrollment can be in. */
 internal sealed class NodeCredentialState {
     /** Nothing was provisioned yet. */
@@ -95,19 +98,24 @@ internal class NodeCredentialStore(context: Context) {
     }
 
     /** The stored enrollment including the decrypted credential. */
-    fun read(): NodeEnrollment? {
+    fun read(): NodeEnrollment? = readBound()?.enrollment
+
+    /** Reads the enrollment and binds caches to it without persisting a digest of the bearer. */
+    fun readBound(): VerifiedNodeEnrollment? {
         if (!enrollmentFile.isFile) return null
         val lines = readLines() ?: throw NodeCredentialUnreadableException(DAMAGED)
         val header = readHeader(lines) ?: throw NodeCredentialUnreadableException(DAMAGED)
         val iv = decodeBytes(lines[4]) ?: throw NodeCredentialUnreadableException(DAMAGED)
         val ciphertext = decodeBytes(lines[5]) ?: throw NodeCredentialUnreadableException(DAMAGED)
         val plaintext = decrypt(iv, ciphertext, header)
-        return NodeEnrollment(
+        val enrollment = NodeEnrollment(
             endpoint = header.endpoint,
             nodeId = header.nodeId,
             credential = String(plaintext, StandardCharsets.UTF_8),
             tlsFingerprint = header.fingerprint,
         )
+        val epoch = NodeDigest.sha256Hex("superagent.node.seal.v1\n" + lines[4] + "\n" + lines[5])
+        return VerifiedNodeEnrollment(enrollment, epoch)
     }
 
     /** Current state of the local enrollment. */
@@ -123,6 +131,7 @@ internal class NodeCredentialStore(context: Context) {
 
     /** Seals the enrollment and commits it with a single atomic rename. */
     fun write(enrollment: NodeEnrollment) {
+        superagent.android.nativecapability.NoticeGrants(appContext).forgetAll()
         val body = try {
             seal(enrollment, obtainKey())
         } catch (invalidated: KeyPermanentlyInvalidatedException) {
@@ -154,6 +163,7 @@ internal class NodeCredentialStore(context: Context) {
      * alias of this store is deleted, every other key of the app stays in place.
      */
     fun clear() {
+        superagent.android.nativecapability.NoticeGrants(appContext).forgetAll()
         enrollmentFile.delete()
         stagingFile.delete()
         try {

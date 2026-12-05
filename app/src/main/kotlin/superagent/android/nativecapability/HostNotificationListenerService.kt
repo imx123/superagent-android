@@ -8,7 +8,7 @@ import android.service.notification.StatusBarNotification
  * The state of the notification listener of this process.
  *
  * The state holds the bounded digests of the applications the user selected and the state of
- * the connection to the platform. It never leaves the process. No automatic upload; only a foreground task preview may select bounded fields.
+ * the connection to the platform. It never leaves the process. Snapshot selection is independent from the opt-in metadata-only live source.
  */
 internal object HostNotificationListenerState {
 
@@ -67,14 +67,21 @@ internal object HostNotificationListenerState {
  */
 class HostNotificationListenerService : NotificationListenerService() {
 
+    private var source: ExternalNoticeSource? = null
+
+    internal fun cancelExternal(pkg: String?) { source?.cancelPackage(pkg) }
+
     override fun onListenerConnected() {
         super.onListenerConnected()
         HostNotificationListenerState.service = this
         HostNotificationListenerState.onConnected()
-        runCatching { activeNotifications }.getOrNull()?.forEach(::onNotificationPosted)
+        source?.close()
+        source = ExternalNoticeSource(applicationContext)
+        runCatching { activeNotifications }.getOrNull()?.forEach(::rememberSnapshot)
     }
 
     override fun onListenerDisconnected() {
+        source?.close(); source = null
         super.onListenerDisconnected()
         // The platform dropped the binding, for example because the user took the grant back.
         HostNotificationListenerState.service = null
@@ -83,6 +90,7 @@ class HostNotificationListenerService : NotificationListenerService() {
     }
 
     override fun onDestroy() {
+        source?.close(); source = null
         HostNotificationListenerState.service = null
         HostNotificationListenerState.onUnbound()
         HostNotificationListenerState.clear()
@@ -91,6 +99,15 @@ class HostNotificationListenerService : NotificationListenerService() {
 
     override fun onNotificationPosted(sbn: StatusBarNotification?) {
         val notification = sbn ?: return
+        // A grant made in this profile does not name the same package in another Android user/work profile.
+        if (notification.user == android.os.Process.myUserHandle()) {
+            source?.posted(notification.packageName, notification.key, notification.postTime,
+                (notification.notification.flags and Notification.FLAG_GROUP_SUMMARY) != 0)
+        }
+        rememberSnapshot(notification)
+    }
+
+    private fun rememberSnapshot(notification: StatusBarNotification) {
         val store = NativeCapabilityStore(applicationContext)
         val selected = store.notificationPackages()
         if (!HostNotificationListenerState.buffer.accepts(notification.packageName, selected)) return

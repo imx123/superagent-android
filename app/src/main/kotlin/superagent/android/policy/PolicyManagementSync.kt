@@ -62,6 +62,7 @@ internal data class PolicySyncGrantLine(
     val appGroup: String?,
     /** The expiry exactly as the control plane wrote it. This screen reads it and never acts on it. */
     val expiry: String?,
+    val resourceExpiries: Map<String,String> = emptyMap(),
 )
 
 /** One permission object of the control plane, as this device knows it. */
@@ -191,7 +192,7 @@ internal object PolicyManagementSync {
         if (!snapshot.readable) return PolicySyncView.UNREADABLE
         val bounded = if (limit < 0) 0 else limit
 
-        val outbox = snapshot.pending.map { lineOfPending(it, snapshot.exactResourceRevoke, snapshot.changeExpiry) }
+        val outbox = snapshot.pending.map { lineOfPending(it, snapshot.exactResourceRevoke, snapshot.changeExpiry, snapshot.exactResourceExpiry) }
         val queued = snapshot.pending.map { it.policyChangeId }.toSet()
 
         val decisions = changes.filter {
@@ -273,7 +274,7 @@ internal object PolicyManagementSync {
             !PermissionSyncWire.isIdentifier(change.sessionId) -> "unusable-session-id"
             change.effect != PolicyEffect.ALLOW -> "not-a-grant"
             change.capability !in PermissionSyncCapture.SYNCED_CAPABILITIES -> "not-a-synced-capability"
-            change.subject != null -> "resource-expiry-is-device-local"
+            change.subject != null && !PermissionSyncWire.isName(change.subject) -> "unusable-subject"
             change.expiresAt != null && !PermissionSyncWire.isMoment(change.expiresAt) -> "unusable-expiry"
             else -> null
         }
@@ -294,6 +295,7 @@ internal object PolicyManagementSync {
         pending: PermissionSyncPending,
         exactResourceRevoke: Boolean,
         changeExpiry: Boolean = true,
+        exactResourceExpiry: Boolean = false,
     ): PolicySyncLine {
         val record = pending.record
         val removes = record.operation == PermissionOperation.REVOKE_RESOURCE
@@ -308,6 +310,7 @@ internal object PolicyManagementSync {
             detail = "队列序号 ${pending.deviceSeq}，本地变更 ${pending.policyChangeId}" + when {
                 // The control plane has not said that it takes a subtraction of one resource:
                 // the change is kept in the durable queue of this device and is not synced.
+                record.operation == PermissionOperation.CHANGE_RESOURCE_EXPIRY && !exactResourceExpiry -> "；控制面不支持单资源期限，本次更改留待同步"
                 removes && !exactResourceRevoke -> "；控制面尚未声明支持精确撤销，此条保留在本机队列等待，未同步"
                 // The control plane answered that it cannot read a change of a term: the change
                 // is kept in the durable queue of this device and is not synced.
@@ -390,5 +393,6 @@ internal object PolicyManagementSync {
         app = grant.app,
         appGroup = grant.appGroup,
         expiry = grant.expiry,
+        resourceExpiries = grant.resourceExpiries,
     )
 }

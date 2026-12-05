@@ -14,6 +14,7 @@ internal data class SelectedResource(
     val sizeBytes: Long?,
     val mimeType: String?,
     val lastModifiedMillis: Long?,
+    val writable: Boolean = false,
 )
 
 internal object SelectedResourceRules {

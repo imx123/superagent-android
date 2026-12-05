@@ -23,6 +23,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -33,6 +34,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -44,11 +46,13 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import superagent.android.BuildConfig
+import superagent.android.nativecapability.AgentWriteConfirmationHost
 import superagent.android.nativecapability.LocalDeviceToolLedgers
 import superagent.android.nativecapability.LocalDeviceToolRecord
 import superagent.android.nativecapability.LocalDeviceToolStatus
 import superagent.android.nativecapability.LocalDeviceToolStatusText
 import superagent.android.nativecapability.LocalDeviceToolSwitch
+import superagent.android.nativecapability.LocalDeviceToolSwitch.Access
 import superagent.android.nativecapability.NativeToolsActivity
 import superagent.android.node.NodeConnectionService
 import superagent.android.node.NodeServiceState
@@ -138,6 +142,7 @@ class LocalTaskActivity : TrialActivity() {
     /** The note that asks the person for the consent of the next turn. */
     private var toolConsent by mutableStateOf<LocalDeviceToolSwitch.Binding?>(null)
     private var toolConsentText by mutableStateOf("")
+    private var toolConsentSelection by mutableStateOf<Set<Access>>(emptySet())
 
     /** The settings of the model, and the secret they carry. */
     private var settingsVisible by mutableStateOf(false)
@@ -181,6 +186,19 @@ class LocalTaskActivity : TrialActivity() {
                     toolRevokeEnabled = toolRevokeEnabled,
                     toolConsentOpen = toolConsent != null,
                     toolConsentText = toolConsentText,
+                    toolConsentAvailable = toolConsent?.available().orEmpty(),
+                    toolConsentSelection = toolConsentSelection,
+                    onToggleToolConsent = { access ->
+                        toolConsentSelection = if (access in toolConsentSelection) toolConsentSelection - access
+                        else toolConsentSelection + access
+                        // A bounded text replacement must be based on an approved read of that exact file.
+                        if (access == Access.FILE_READ && access !in toolConsentSelection) {
+                            toolConsentSelection = toolConsentSelection - Access.FILE_WRITE
+                        }
+                        if (access == Access.FILE_WRITE && access in toolConsentSelection) {
+                            toolConsentSelection = toolConsentSelection + Access.FILE_READ
+                        }
+                    },
                     settingsVisible = settingsVisible,
                     providerText = providerText,
                     modelText = modelText,
@@ -208,16 +226,19 @@ class LocalTaskActivity : TrialActivity() {
                         val consent = toolConsent
                         toolConsent = null
                         toolConsentText = ""
-                        if (consent != null) {
-                            LocalDeviceToolSwitch.allow(consent)
+                        if (consent != null && toolConsentSelection.isNotEmpty()) {
+                            LocalDeviceToolSwitch.allow(consent, toolConsentSelection)
                             renderTool()
                         }
+                        toolConsentSelection = emptySet()
                     },
                     onToolConsentDismiss = {
                         toolConsent = null
                         toolConsentText = ""
+                        toolConsentSelection = emptySet()
                     },
                 )
+                AgentWriteConfirmationHost()
             }
         }
         render()
@@ -250,6 +271,9 @@ class LocalTaskActivity : TrialActivity() {
     }
 
     override fun onStop() {
+        LocalDeviceToolSwitch.revoke()
+        toolConsent = null
+        toolConsentSelection = emptySet()
         super.onStop()
         releaseSessionListener()
         releaseControlObserver()
@@ -303,14 +327,17 @@ class LocalTaskActivity : TrialActivity() {
             return
         }
         val current = runCatching { superagent.android.worker.AndroidWorkerModelStore(this).readMeta() }.getOrNull()
-        val calendar = superagent.android.nativecapability.NativeCapabilityStore(this).selectedCalendarId
-        if (current == null || calendar <= 0 || !superagent.android.nativecapability.DeviceCalendarStore(this).hasReadPermission()) {
-            toolStatusText = "请选择已授权的日历并配置模型，再允许本次读取。"
+        if (current == null) {
+            toolStatusText = "请先配置本机模型。"
             return
         }
-        val binding = LocalDeviceToolSwitch.Binding(calendar, current)
-        toolConsentText =
-            "下一次任务可以读取日历 #$calendar。事件标题和时间将提供给 ${current.provider}/${current.model}，端点 ${current.baseUrl}。"
+        val binding = LocalDeviceToolSwitch.Binding.capture(this, current)
+        if (binding.available().isEmpty()) {
+            toolStatusText = "请先授权日历、选择文件，或完成配对并下载已审核记忆。"
+            return
+        }
+        toolConsentSelection = emptySet()
+        toolConsentText = "仅下一次任务可用。模型会收到所选工具读取的内容：${current.provider}/${current.model}，端点 ${current.baseUrl}。实际写入前会再请你确认。"
         toolConsent = binding
     }
 
@@ -390,6 +417,7 @@ class LocalTaskActivity : TrialActivity() {
             fingerprint = fingerprintText,
         )
         val typedKey = apiKeyText
+        LocalDeviceToolSwitch.revoke()
         saving = true
         settingsStatus = "保存中…"
         ioScope.launch {
@@ -501,6 +529,9 @@ private fun LocalTaskPage(
     toolRevokeEnabled: Boolean,
     toolConsentOpen: Boolean,
     toolConsentText: String,
+    toolConsentAvailable: Set<Access>,
+    toolConsentSelection: Set<Access>,
+    onToggleToolConsent: (Access) -> Unit,
     settingsVisible: Boolean,
     providerText: String,
     modelText: String,
@@ -591,7 +622,7 @@ private fun LocalTaskPage(
                 state = if (toolEnabled) WorkState.Live else WorkState.Stopped,
                 word = if (toolEnabled) "已开启" else "已关闭",
             ) {
-                TrialNote("本机工具（默认关闭）：只有开启后，本次回合才会带一个只读的本机工具。")
+                TrialNote("默认关闭。运行前可选择允许的读取能力；实际写入前会另行确认。")
                 if (toolStatusText.isNotBlank()) Text(toolStatusText, style = MaterialTheme.typography.bodyMedium)
                 TrialNote("本机工具调用记录（只含工具名、状态、时间、简短原因和会话；不含日历内容、通知、文件或模型凭据）")
                 if (toolRecords.isEmpty()) {
@@ -727,12 +758,18 @@ private fun LocalTaskPage(
     }
     if (toolConsentOpen) {
         TrialSheet(
-            title = "允许下一次任务读取日历",
+            title = "选择下一次任务可用的本机工具",
             dismiss = onToolConsentDismiss,
-            actionLabel = "允许本次",
+            actionLabel = if (toolConsentSelection.isEmpty()) null else "允许本次",
             action = onToolConsent,
         ) {
             Text(toolConsentText)
+            toolConsentAvailable.forEach { access ->
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Checkbox(checked = access in toolConsentSelection, onCheckedChange = { onToggleToolConsent(access) })
+                    Text(access.label)
+                }
+            }
         }
     }
 }

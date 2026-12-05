@@ -435,6 +435,25 @@ class PermissionSyncClientTest {
     }
 
     @Test
+    fun resourceDeadlineWaitsAcrossReopenAndIsNeverRetriedAsAWholeRuleOnAnOldServer() {
+        val subject = "mcp__x__y"
+        val until = "2030-01-01T00:00:00.000Z"
+        policy.changes += PolicyChange.create(scope=account, request=PolicyChangeRequest(
+            session=PolicySessionKey.canonical("worker-1"), capability=PolicyCapability.TOOL, subject=subject,
+            effect=PolicyEffect.ALLOW, note="", origin=PolicyChange.ORIGIN_TRUSTED_EXPIRY, expiresAt=until, syncBaseRevision=0),
+            revision=1,createdAt="2026-01-01T00:00:00.000Z",origin=PolicyChange.ORIGIN_TRUSTED_EXPIRY)
+        client().runRound()
+        assertTrue(transport.pushes.isEmpty())
+        val held=store.pending().single().record
+        assertEquals(PermissionOperation.CHANGE_RESOURCE_EXPIRY,held.operation)
+        transport.pullAnswer=PermissionSyncAnswer.Ok(pullResponse(revision=0).copy(exactResourceExpiry=true))
+        client().runRound()
+        assertEquals(held,transport.pushes.single().single().record)
+        assertEquals(listOf(subject),held.resourceScope)
+        assertEquals(until,held.expiry)
+    }
+
+    @Test
     fun anExactRevokeOfTheUserIsSentToAControlPlaneThatDeclaredTheOperation() {
         val change = exactRevoke(revision = 1, subject = "mcp__x__y")
         policy.changes += change

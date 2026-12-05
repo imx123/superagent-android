@@ -165,6 +165,7 @@ internal object PermissionSyncWire {
         grant.appGroup?.let { parts += "\"appGroup\":" + jsonString(it) }
         parts += "\"resourceScope\":" + jsonStringArray(grant.resourceScope)
         grant.expiry?.let { parts += "\"expiry\":" + jsonString(it) }
+        if (grant.resourceExpiries.isNotEmpty()) parts += "\"resourceExpiries\":" + grant.resourceExpiries.entries.joinToString(",", "{", "}") { jsonString(it.key) + ":" + jsonString(it.value) }
         return "{" + parts.joinToString(separator = ",") + "}"
     }
 
@@ -391,6 +392,7 @@ internal object PermissionSyncWire {
             confirmedChangeIds = confirmed,
             gap = gap == true,
             exactResourceRevoke = exactResourceRevoke,
+            exactResourceExpiry = root.boolean("exactResourceExpiry") == true,
             resolutions = resolutions,
         )
     }
@@ -435,6 +437,9 @@ internal object PermissionSyncWire {
             (resourceScope.size != 1 || !isName(resourceScope.single()) || "expiry" in root ||
                 "resolves" in root || scope == PermissionScope.Global)
         ) return null
+        if (operation == PermissionOperation.CHANGE_RESOURCE_EXPIRY &&
+            (scope !is PermissionScope.Canonical || resourceScope.size != 1 || !isName(resourceScope.single()) ||
+            capability !in setOf("tool", "phone-use") || ("expiry" in root && root.text("expiry")?.let(::isMoment) != true) || "resolves" in root)) return null
         val evidence = root["userActionEvidence"] as? JsonObject ?: return null
         val evidenceType = evidence.text("type")?.let { PermissionEvidenceType.of(it) } ?: return null
         val createdAt = root.text("createdAt") ?: return null
@@ -604,6 +609,7 @@ internal enum class PermissionOperation(val wire: String) {
     REVOKE("revoke"),
     CHANGE_SCOPE("change_scope"),
     CHANGE_EXPIRY("change_expiry"),
+    CHANGE_RESOURCE_EXPIRY("change_resource_expiry"),
 
     /**
      * The restrict-only subtraction of one exact resource of one existing grant.
@@ -782,7 +788,9 @@ internal data class PermissionChangeRecord(
             (expiry == null || PermissionSyncWire.isMoment(expiry)) &&
             PermissionSyncWire.isMoment(createdAt) &&
             scopeIsSendable() &&
-            (operation != PermissionOperation.REVOKE_RESOURCE || isRestrictOnly())
+            (operation != PermissionOperation.REVOKE_RESOURCE || isRestrictOnly()) &&
+            (operation != PermissionOperation.CHANGE_RESOURCE_EXPIRY ||
+             (scope is PermissionScope.Canonical && resourceScope.size == 1 && capability in setOf("tool","phone-use") && resolves == null))
 
     /**
      * True when a revoke of one resource says nothing but the one resource that goes away.
@@ -814,6 +822,7 @@ internal data class PermissionGrant(
     val appGroup: String? = null,
     val resourceScope: List<String>,
     val expiry: String? = null,
+    val resourceExpiries: Map<String, String> = emptyMap(),
 )
 
 /** One change of a device, with the signature of it. */
@@ -941,6 +950,7 @@ internal data class PermissionPullResponse(
     val exactResourceRevoke: Boolean = false,
     /** The receipts of the decisions the person made, as the control plane published them. */
     val resolutions: List<PermissionResolutionView> = emptyList(),
+    val exactResourceExpiry: Boolean = false,
 )
 
 /**
@@ -953,7 +963,13 @@ private fun decodeGrant(element: kotlinx.serialization.json.JsonElement): Permis
     val root = element as? JsonObject ?: return null
     val capability = root.text("capability") ?: return null
     val resources = root.strings("resourceScope") ?: return null
+    val limits = if ("resourceExpiries" !in root) emptyMap() else {
+        val obj = root["resourceExpiries"] as? JsonObject ?: return null
+        if (obj.size > PermissionSyncWire.MAX_RESOURCES || obj.keys.any { !PermissionSyncWire.isName(it) }) return null
+        obj.keys.associateWith { name -> obj.text(name)?.takeIf { PermissionSyncWire.isMoment(it) && superagent.android.policy.PolicyExpiry.isInstant(it) } ?: "1970-01-01T00:00:00.000Z" }
+    }
     return PermissionGrant(
+        resourceExpiries = limits,
         capability = capability,
         app = root.text("app"),
         appGroup = root.text("appGroup"),

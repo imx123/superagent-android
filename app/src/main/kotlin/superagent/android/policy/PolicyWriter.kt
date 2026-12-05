@@ -203,9 +203,7 @@ internal class PolicyOperator internal constructor(private val writer: PolicyWri
      * one resource. It is an allow of the same capability and the same resource the user saw, so
      * the decision of the store is the decision of the user from the next call on.
      *
-     * The term of **one exact resource** is a fact of this device and is not sent: the wire
-     * carries the term of a whole capability and has no shape for the term of one resource of
-     * it, and a term of one resource may never become a term of every resource.
+     * When synced, the term of an exact resource applies to that resource only.
      *
      * A `null` term is the absence of a term and never a special date, so an allow that is made
      * permanent again is written the way an allow that never had a term is written.

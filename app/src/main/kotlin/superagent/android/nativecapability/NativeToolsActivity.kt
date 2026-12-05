@@ -116,9 +116,9 @@ internal fun NativeToolsHost(onBack: () -> Unit, active: Boolean = true) {
     /** The state of the calendar. */
     var calendarRead by remember { mutableStateOf(false) }
     var calendarStatus by remember { mutableStateOf("") }
-    var calendarSources by remember { mutableStateOf(emptyList<CalendarSource>()) }
+    var writable by remember { mutableStateOf(false) }
+    var pending by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(0L) }
     var calendarSelectedId by remember { mutableStateOf(0L) }
-    var calendarResult by remember { mutableStateOf("") }
 
     /** The state of the notification listener. */
     var noticeEnabled by remember { mutableStateOf(false) }
@@ -132,8 +132,6 @@ internal fun NativeToolsHost(onBack: () -> Unit, active: Boolean = true) {
     var resourcesWithoutGrant by remember { mutableStateOf(0) }
 
     /** The range of the calendar the person set. */
-    var rangeStart by remember { mutableStateOf(0L) }
-    var rangeEnd by remember { mutableStateOf(0L) }
 
     /**
      * Which page of this screen is in front: the list of the areas, one page for each area,
@@ -213,56 +211,9 @@ internal fun NativeToolsHost(onBack: () -> Unit, active: Boolean = true) {
         val read = calendarStore.hasReadPermission()
         calendarRead = read
         calendarSelectedId = store.selectedCalendarId
+        writable = calendarSelectedId > 0 && store.writableCalendar == calendarSelectedId && calendarStore.hasWritePermission()
         calendarStatus = "读取权限：${granted(read)} · " +
             "已选日历 ID：${store.selectedCalendarId.takeIf { it > 0L } ?: "未选择"}"
-    }
-
-    fun renderCalendars() {
-        if (!calendarStore.hasReadPermission()) {
-            calendarSources = emptyList()
-            return
-        }
-        calendarSources = calendarStore.calendars()
-    }
-
-    fun selectCalendar(id: Long) {
-        store.selectedCalendarId = id
-        renderCalendarStatus()
-        renderCalendars()
-    }
-
-    fun setRange(startOffsetDays: Int, endOffsetDays: Int) {
-        val start = startOfToday() + startOffsetDays * DAY_MILLIS
-        rangeStart = start
-        rangeEnd = start + (endOffsetDays - startOffsetDays) * DAY_MILLIS
-        calendarResult = "范围已设定：${formatMoment(rangeStart)} 至 ${formatMoment(rangeEnd)}"
-    }
-
-    fun setRangeFromNow(startOffsetDays: Int, endOffsetDays: Int) {
-        val now = System.currentTimeMillis()
-        rangeStart = now + startOffsetDays * DAY_MILLIS
-        rangeEnd = now + endOffsetDays * DAY_MILLIS
-        calendarResult = "范围已设定：${formatMoment(rangeStart)} 至 ${formatMoment(rangeEnd)}"
-    }
-
-    fun showCalendarEvents() {
-        val calendarId = store.selectedCalendarId
-        if (calendarId <= 0L) {
-            calendarResult = "请先选定一个日历来源。"
-            return
-        }
-        if (rangeEnd <= rangeStart) {
-            calendarResult = "请先设定范围。"
-            return
-        }
-        val rows = calendarStore.events(calendarId, rangeStart, rangeEnd, CalendarRules.MAX_ROWS)
-        calendarResult = when {
-            rows == null -> "无法读取：权限可能已被撤回，或日历来源已不存在。"
-            rows.isEmpty() -> "该范围内没有事件。"
-            else -> rows.joinToString("\n") { row ->
-                "${formatMoment(row.startMillis)} – ${formatMoment(row.endMillis)}  ${row.title}"
-            }
-        }
     }
 
     fun openNotificationListenerSettings() {
@@ -301,7 +252,7 @@ internal fun NativeToolsHost(onBack: () -> Unit, active: Boolean = true) {
     }
 
     /** The result of the picker of the platform, read the way the old result was read. */
-    fun handlePickedResource(resultCode: Int, data: Intent?) {
+    fun handlePickedResource(resultCode: Int, data: Intent?, write: Boolean = false) {
         if (resultCode != Activity.RESULT_OK) {
             resourceStatus = "没有选择任何资源。"
             return
@@ -312,8 +263,8 @@ internal fun NativeToolsHost(onBack: () -> Unit, active: Boolean = true) {
             return
         }
         val flags = data.flags and
-            (Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
-        val refusal = resourceStore.rememberFromPicker(uri, flags)
+            (Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION or Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
+        val refusal = resourceStore.rememberFromPicker(uri, flags, write)
         resourceStatus = refusal?.let { "未保留（$it）" } ?: "已保留该资源。"
         renderResources()
     }
@@ -326,7 +277,6 @@ internal fun NativeToolsHost(onBack: () -> Unit, active: Boolean = true) {
     fun refreshAll() {
         renderHost()
         renderCalendarStatus()
-        renderCalendars()
         renderNotifications()
         renderResources()
     }
@@ -340,7 +290,6 @@ internal fun NativeToolsHost(onBack: () -> Unit, active: Boolean = true) {
      */
     val requestCalendarRead = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
         renderCalendarStatus()
-        renderCalendars()
     }
 
     /**
@@ -348,6 +297,14 @@ internal fun NativeToolsHost(onBack: () -> Unit, active: Boolean = true) {
      * screen built, so the type and the list of the media types stay exactly the same; the
      * request code only decides which of the two results is read.
      */
+    val requestWrite = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { ok ->
+        if(ok && pending == store.selectedCalendarId && calendarStore.writableCalendar(pending)) store.grantCalendarWrite(pending)
+        pending = 0L
+        renderCalendarStatus()
+    }
+    val pickWritable = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        handlePickedResource(result.resultCode, result.data, write = true)
+    }
     val pickDocument = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
         handlePickedResource(result.resultCode, result.data)
     }
@@ -361,11 +318,14 @@ internal fun NativeToolsHost(onBack: () -> Unit, active: Boolean = true) {
         // asks for a broad storage permission.
         val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
             addCategory(Intent.CATEGORY_OPENABLE)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
+            if(requestCode == REQUEST_WRITABLE) addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
             type = if (mimeTypes == null) "*/*" else mimeTypes.first()
             mimeTypes?.let { putExtra(Intent.EXTRA_MIME_TYPES, it) }
         }
         try {
-            if (requestCode == REQUEST_DOCUMENT) {
+            if(requestCode == REQUEST_WRITABLE) pickWritable.launch(intent)
+            else if (requestCode == REQUEST_DOCUMENT) {
                 pickDocument.launch(intent)
             } else {
                 pickMedia.launch(intent)
@@ -434,9 +394,8 @@ internal fun NativeToolsHost(onBack: () -> Unit, active: Boolean = true) {
         calendar = CalendarView(
             read = calendarRead,
             status = calendarStatus,
-            sources = calendarSources,
+            writable = writable,
             selectedId = calendarSelectedId,
-            result = calendarResult,
         ),
         notice = NoticeView(
             enabled = noticeEnabled,
@@ -459,12 +418,17 @@ internal fun NativeToolsHost(onBack: () -> Unit, active: Boolean = true) {
             requestRead = {
                 requestCalendarRead.launch(Manifest.permission.READ_CALENDAR)
             },
-            refreshCalendars = { renderCalendars() },
+            toggleWrite = {
+                val id = store.selectedCalendarId
+                if (writable) store.grantCalendarWrite(0)
+                else if (id > 0 && calendarStore.writableCalendar(id)) store.grantCalendarWrite(id)
+                else if (id > 0 && !calendarStore.hasWritePermission()) {
+                    pending = id
+                    requestWrite.launch(Manifest.permission.WRITE_CALENDAR)
+                }
+                renderCalendarStatus()
+            },
             openCalendarPicker = { start(Intent(context, CalendarPickerActivity::class.java)) },
-            selectCalendar = { id -> selectCalendar(id) },
-            setRange = { from, to -> setRange(from, to) },
-            setRangeFromNow = { from, to -> setRangeFromNow(from, to) },
-            showEvents = { showCalendarEvents() },
             openNotificationSettings = { openNotificationListenerSettings() },
             openAppPicker = { start(Intent(context, NotificationAppPickerActivity::class.java)) },
             clearDigest = {
@@ -472,6 +436,8 @@ internal fun NativeToolsHost(onBack: () -> Unit, active: Boolean = true) {
                 renderNotifications()
             },
             pickDocument = { openPicker(REQUEST_DOCUMENT, null) },
+            pickWritable = { openPicker(REQUEST_WRITABLE, null) },
+            revokeWrite = { resource -> resourceStore.revokeWrite(android.net.Uri.parse(resource.uri)); renderResources() },
             pickMedia = { openPicker(REQUEST_MEDIA, arrayOf("image/*", "video/*", "audio/*")) },
             forgetResource = { resource -> forgetResource(resource) },
             openPhoneUse = { start(Intent(context, PhoneUseControlActivity::class.java)) },
@@ -532,9 +498,8 @@ private data class HostView(
 private data class CalendarView(
     val read: Boolean,
     val status: String,
-    val sources: List<CalendarSource>,
+    val writable: Boolean,
     val selectedId: Long,
-    val result: String,
 )
 
 /** What the notification section shows. */
@@ -560,16 +525,14 @@ private class NativeToolsActions(
     val pickHostApp: () -> Unit,
     val pickHostLink: () -> Unit,
     val requestRead: () -> Unit,
-    val refreshCalendars: () -> Unit,
+    val toggleWrite: () -> Unit,
     val openCalendarPicker: () -> Unit,
-    val selectCalendar: (Long) -> Unit,
-    val setRange: (Int, Int) -> Unit,
-    val setRangeFromNow: (Int, Int) -> Unit,
-    val showEvents: () -> Unit,
     val openNotificationSettings: () -> Unit,
     val openAppPicker: () -> Unit,
     val clearDigest: () -> Unit,
     val pickDocument: () -> Unit,
+    val pickWritable: () -> Unit,
+    val revokeWrite: (SelectedResource) -> Unit,
     val pickMedia: () -> Unit,
     val forgetResource: (SelectedResource) -> Unit,
     val openPhoneUse: () -> Unit,
@@ -660,7 +623,7 @@ private fun HomePage(
         )
         Ledger {
             EntryRow("外部入口", "允许打开你选定的应用与链接", true) { openStep(NativeToolsStep.Host) }
-            EntryRow("日历", "查看你选定日历里的事件", true) { openStep(NativeToolsStep.Calendar) }
+            EntryRow("日历", "管理智能体可用的日历和权限", true) { openStep(NativeToolsStep.Calendar) }
             EntryRow("通知", "查看你选定应用的通知", true) { openStep(NativeToolsStep.Notice) }
             EntryRow("文件与媒体", "用系统选择器选文件并管理", true) {
                 openStep(NativeToolsStep.Resources)
@@ -754,34 +717,12 @@ private fun CalendarPage(calendar: CalendarView, actions: NativeToolsActions, pr
                     actions.openCalendarPicker()
                 }
             }
-            OutlinedButton(
-                onClick = actions.refreshCalendars,
-                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
-            ) {
-                Text("刷新日历来源")
+            if (calendar.read && calendar.selectedId > 0) {
+                OutlinedButton(onClick = actions.toggleWrite) {
+                    Text(if (calendar.writable) "撤回智能体对所选日历的写权限" else "单独授权智能体写所选日历")
+                }
             }
-            TrialNote("选择要查看的时间范围：")
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedButton(
-                    onClick = { actions.setRange(0, 1) },
-                    modifier = Modifier.heightIn(min = 48.dp),
-                ) { Text("今天") }
-                OutlinedButton(
-                    onClick = { actions.setRangeFromNow(0, 7) },
-                    modifier = Modifier.heightIn(min = 48.dp),
-                ) { Text("未来 7 天") }
-                OutlinedButton(
-                    onClick = { actions.setRangeFromNow(-30, 0) },
-                    modifier = Modifier.heightIn(min = 48.dp),
-                ) { Text("过去 30 天") }
-            }
-            OutlinedButton(
-                onClick = actions.showEvents,
-                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
-            ) {
-                Text("查看所选日历的该范围（最多 50 条）")
-            }
-            if (calendar.result.isNotBlank()) TrialNote(calendar.result)
+            TrialNote("这里只设置权限，不展示或编辑日程。智能体提出的每次写入都要你单独确认。")
         }
     }
 }
@@ -876,7 +817,7 @@ private fun ResourceSection(resources: ResourceView, actions: NativeToolsActions
             onClick = actions.pickDocument,
             modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
         ) {
-            Text("用系统选择器选择文档")
+            Text("选择只读文档")
         }
         OutlinedButton(
             onClick = actions.pickMedia,
@@ -884,6 +825,7 @@ private fun ResourceSection(resources: ResourceView, actions: NativeToolsActions
         ) {
             Text("用系统选择器选择媒体")
         }
+        OutlinedButton(onClick = actions.pickWritable) { Text("另选文档，允许智能体提议替换内容") }
         if (resources.resources.isEmpty()) {
             TrialNote("还没有选定任何文档或媒体。")
         } else {
@@ -894,7 +836,7 @@ private fun ResourceSection(resources: ResourceView, actions: NativeToolsActions
                     LedgerRow(
                         title = resource.displayName ?: resource.uri,
                         state = if (lost) WorkState.Flag else WorkState.Live,
-                        word = if (lost) "授权已失效" else "已保留",
+                        word = if (lost) "授权已失效" else if(resource.writable) "允许提议写入" else "只读",
                         facts = if (lost) {
                             listOf(resource.uri, "授权已失效，需要重新选择。")
                         } else {
@@ -904,6 +846,7 @@ private fun ResourceSection(resources: ResourceView, actions: NativeToolsActions
                             )
                         },
                     ) {
+                        if(resource.writable) TextButton(onClick = { actions.revokeWrite(resource) }) { Text("改为只读") }
                         TextButton(
                             onClick = {
                                 if (armed) actions.forgetResource(resource) else armed = true
@@ -944,6 +887,7 @@ private fun formatMoment(millis: Long): String =
     SimpleDateFormat("MM-dd HH:mm", Locale.getDefault()).format(Date(millis))
 
 private const val REQUEST_CALENDAR = 41
+private const val REQUEST_WRITABLE = 44
 private const val REQUEST_DOCUMENT = 42
 private const val REQUEST_MEDIA = 43
 private const val DAY_MILLIS = 24L * 60 * 60 * 1000

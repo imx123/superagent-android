@@ -60,6 +60,7 @@ internal data class CalendarEventRow(
     val endMillis: Long,
     val title: String,
     val allDay: Boolean = false,
+    val eventId: Long? = null,
 )
 
 /**

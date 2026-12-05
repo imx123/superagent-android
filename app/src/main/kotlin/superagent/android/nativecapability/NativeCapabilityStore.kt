@@ -50,7 +50,15 @@ internal class NativeCapabilityStore(context: Context) {
     /** The id of the calendar the user selected, or 0 when the user selected none. */
     var selectedCalendarId: Long
         get() = prefs.getLong(KEY_CALENDAR_ID, 0L)
-        set(value) = prefs.edit().putLong(KEY_CALENDAR_ID, value).apply()
+        set(value) {
+            if (selectedCalendarId != value) prefs.edit().putLong(KEY_CALENDAR_ID, value)
+                .remove("write-calendar-id").apply()
+        }
+
+    val writableCalendar: Long get() = prefs.getLong("write-calendar-id", 0L)
+    fun grantCalendarWrite(id: Long) {
+        prefs.edit().putLong("write-calendar-id", if (id > 0L && selectedCalendarId == id) id else 0L).apply()
+    }
 
     // ----------------------------------------------------------- notifications
 

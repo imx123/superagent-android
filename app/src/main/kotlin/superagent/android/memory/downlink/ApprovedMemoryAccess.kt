@@ -24,7 +24,7 @@ internal data class ApprovedMemoryAccess(
 ) {
     /** True when the access covers the scope of a record. */
     fun allows(scopeType: ApprovedMemoryScopeType, scopeId: String): Boolean = when (scopeType) {
-        ApprovedMemoryScopeType.USER_GLOBAL -> userGlobal
+        ApprovedMemoryScopeType.USER_GLOBAL -> userGlobal && scopeId == "global"
         ApprovedMemoryScopeType.NODE_ENV -> covers(nodeEnvScopeIds, scopeId)
         ApprovedMemoryScopeType.PROJECT -> covers(projectScopeIds, scopeId)
     }

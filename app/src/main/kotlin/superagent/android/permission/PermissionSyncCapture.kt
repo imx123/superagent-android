@@ -184,30 +184,22 @@ internal class PermissionSyncCapture(
      */
     private fun derive(change: PolicyChange, changes: List<PolicyChange>): List<Derived>? {
         if (change.namespace != PolicySessionNamespace.CANONICAL) return null
-        // The user changed the term of an allow. The wire carries the term of one **whole
-        // capability** of one permission object: `change_expiry` is applied to the grant of the
-        // capability and keeps the reach that grant already has. There is no shape on the wire
-        // for the term of one single resource of a capability, so a term of one resource is
-        // never sent: it may never become the term of every resource of that capability.
-        //
-        // A change of this origin is never read as anything else — not as a grant, not as an
-        // expansion, not as a retain-list and not as a subtraction of one resource.
+        // A whole-capability term and an exact-resource term have different signed operations.
+        // Neither form grants a resource that was not already authorized.
         if (change.origin == PolicyChange.ORIGIN_TRUSTED_EXPIRY) {
             if (change.authority != PolicyAuthority.LOCAL) return null
             if (!PermissionSyncWire.isIdentifier(change.sessionId)) return null
             if (change.effect != PolicyEffect.ALLOW) return null
             if (!SYNCED_CAPABILITIES.contains(change.capability)) return null
-            if (change.subject != null) return null
+            if (change.subject != null && !PermissionSyncWire.isName(change.subject)) return null
             val expiry = change.expiresAt
             if (expiry != null && !PermissionSyncWire.isMoment(expiry)) return null
             return listOf(
                 Derived(
                     chainKey = chainKey(change.sessionId, change.capability),
                     capability = change.capability.wire,
-                    operation = PermissionOperation.CHANGE_EXPIRY,
-                    // The record names no resource: the control plane keeps the reach of the
-                    // grant and changes only its term.
-                    resourceScope = emptyList(),
+                    operation = if (change.subject == null) PermissionOperation.CHANGE_EXPIRY else PermissionOperation.CHANGE_RESOURCE_EXPIRY,
+                    resourceScope = listOfNotNull(change.subject),
                     // An absent expiry is the absence of a term and never a special date, so
                     // the record of a capability that is made permanent again carries no
                     // expiry at all.
@@ -360,9 +352,7 @@ internal class PermissionSyncCapture(
             !PermissionSyncWire.isIdentifier(change.sessionId) -> "unusable-session-id"
             change.effect != PolicyEffect.ALLOW -> "not-a-grant"
             change.capability !in SYNCED_CAPABILITIES -> "not-a-synced-capability"
-            // The term of one exact resource stays on this device: the wire has no shape for
-            // it, and it may never become the term of the whole capability.
-            change.subject != null -> "resource-expiry-is-device-local"
+            change.subject != null && !PermissionSyncWire.isName(change.subject) -> "unusable-subject"
             change.expiresAt != null && !PermissionSyncWire.isMoment(change.expiresAt) -> "unusable-expiry"
             else -> "not-sendable"
         }

@@ -327,6 +327,29 @@ class PolicyExpiryTest {
         assertEquals(PolicyReason.STORE_UNREADABLE, decision.reason)
     }
 
+    @Test
+    fun inboundResourceExpiryIsDurableAtEqualityAndLeavesItsSiblingAvailable() {
+        val changes = MemoryPolicyChangeLog()
+        val logFile = java.io.File(folder.root, "synthetic-term.log")
+        fun reopen(): PolicyStore {
+            val limits = FilePolicyTermLimitLog(logFile)
+            return PolicyStore(accountScope,changes, CanonicalPolicyProvider { _,_,_ ->
+                PolicyDecision.allowed(PolicyReason.CANONICAL_POLICY, PolicySource.CANONICAL_POLICY)
+            }, PolicyScopeConfiguration(localGrantConfersCanonicalAuthority = true),clock(),limits,limits)
+        }
+        val first = reopen()
+        first.policyOperator().allowByUser(sessionA,PolicyCapability.PHONE_USE,token)
+        first.policyOperator().allowByUser(sessionA,PolicyCapability.PHONE_USE,otherToken)
+        assertEquals(PolicyTermLimitOutcome.Stricter,
+            first.limitExpiryByControlPlane(sessionA,PolicyCapability.PHONE_USE,end,token))
+        now = millis(end)
+        val reopened = reopen()
+        assertEquals(PolicyReason.EXPIRED,reopened.decide(sessionA,PolicyCapability.PHONE_USE,token).reason)
+        assertTrue(reopened.decide(sessionA,PolicyCapability.PHONE_USE,otherToken).allowed)
+        reopened.limitExpiryByControlPlane(sessionA,PolicyCapability.PHONE_USE,null,token)
+        assertTrue(reopen().decide(sessionA,PolicyCapability.PHONE_USE,token).allowed)
+    }
+
     // --------------------------------------------------------------- the screen
 
     @Test
@@ -347,10 +370,9 @@ class PolicyExpiryTest {
         val change = (outcome as PolicyMutationOutcome.Recorded).change
         assertEquals(end, change.expiresAt)
         assertEquals(PolicyChange.ORIGIN_TRUSTED_EXPIRY, change.origin)
-        // A term of one exact resource is a fact of this device: it carries no causal base, so
-        // it is never sent and it can never become the term of the whole capability.
-        assertNull(change.syncBaseRevision)
-        assertFalse(PolicyManagementModel.canSyncExpiryEdit(grant))
+        // The signed edit retains its causal base; the capture maps it to the exact resource operation.
+        assertEquals(7L, change.syncBaseRevision)
+        assertTrue(PolicyManagementModel.canSyncExpiryEdit(grant))
         now = millis(end) + 1L
         assertEquals(PolicyReason.EXPIRED, store.decide(sessionA, PolicyCapability.PHONE_USE, token).reason)
     }

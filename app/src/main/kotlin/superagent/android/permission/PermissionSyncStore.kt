@@ -183,6 +183,11 @@ internal class PermissionSyncStore(private val directory: File) {
      * answer, never by a guess: a change of a term that a control plane cannot read waits in the
      * durable queue of this device instead of being lost.
      */
+    fun observeExactExpiry(supported: Boolean) = synchronized(lock) {
+        val state = readState()
+        if (state.exactResourceExpiry != supported) writeState(state.copy(exactResourceExpiry = supported))
+    }
+
     fun changeExpirySupported(): Boolean = synchronized(lock) { readState().changeExpiry }
 
     /** Remembers whether the control plane reads a change of a term. */
@@ -342,6 +347,7 @@ internal class PermissionSyncStore(private val directory: File) {
             conflicts = conflicts,
             exactResourceRevoke = state.exactResourceRevoke,
             changeExpiry = state.changeExpiry,
+            exactResourceExpiry = state.exactResourceExpiry,
         )
     }
 
@@ -408,6 +414,7 @@ internal class PermissionSyncStore(private val directory: File) {
         val lastDeviceSeq: Long,
         val exactResourceRevoke: Boolean = false,
         val changeExpiry: Boolean = true,
+    val exactResourceExpiry: Boolean = false,
     )
 
     /** Reads the small state. A file of an older build is read with the defaults of the fields it misses. */
@@ -436,6 +443,7 @@ internal class PermissionSyncStore(private val directory: File) {
             // control plane of this schema carries the operation, so the fact is true until a
             // control plane answers that it cannot read the record.
             changeExpiry = root.boolean("changeExpiry") ?: true,
+            exactResourceExpiry = root.boolean("exactResourceExpiry") ?: false,
         )
     }
 
@@ -447,6 +455,7 @@ internal class PermissionSyncStore(private val directory: File) {
             "\"policyCursor\":" + state.policyCursor + "," +
             "\"lastDeviceSeq\":" + state.lastDeviceSeq + "," +
             "\"exactResourceRevoke\":" + state.exactResourceRevoke + "," +
+            "\"exactResourceExpiry\":" + state.exactResourceExpiry + "," +
             "\"changeExpiry\":" + state.changeExpiry +
             "}"
         writeAtomically(File(directory, STATE_FILE_NAME), body)
@@ -612,6 +621,7 @@ internal data class PermissionSyncReadOnlySnapshot(
     val exactResourceRevoke: Boolean = false,
     /** Whether the control plane this device last answered with reads a change of a term. */
     val changeExpiry: Boolean = true,
+    val exactResourceExpiry: Boolean = false,
 ) {
     companion object {
         /** The snapshot of a partition whose state could not be read. */

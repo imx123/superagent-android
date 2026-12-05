@@ -122,6 +122,7 @@ internal class LocalDeviceToolGate(
                 rows.forEach { row ->
                     add(
                         buildJsonObject {
+                            row.eventId?.let { put("eventId", JsonPrimitive(it)) }
                             put("startMillis", JsonPrimitive(row.startMillis))
                             put("endMillis", JsonPrimitive(row.endMillis))
                             put("title", JsonPrimitive(row.title.take(LocalDeviceTool.MAX_TITLE_LENGTH)))

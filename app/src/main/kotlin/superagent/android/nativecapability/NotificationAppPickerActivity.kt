@@ -47,6 +47,10 @@ import superagent.android.phone.WorkState
 /** The full launcher-visible catalog stays on the device and cannot grant itself permission. */
 class NotificationAppPickerActivity : TrialActivity() {
     private val store by lazy { NativeCapabilityStore(this) }
+    private val grants by lazy { NoticeGrants(this) }
+    private val live get() = intent.getBooleanExtra("externalSource", false)
+    private var recipient: String? = null
+    private var message by mutableStateOf("")
     private var refresh by mutableIntStateOf(0)
     private var selected by mutableStateOf(emptySet<String>())
 
@@ -61,6 +65,8 @@ class NotificationAppPickerActivity : TrialActivity() {
                 NotificationAppPicker(
                     catalog = catalog,
                     selected = selected,
+                    live = live,
+                    message = message,
                     onBack = ::finish,
                     onChange = ::change,
                 )
@@ -70,11 +76,20 @@ class NotificationAppPickerActivity : TrialActivity() {
 
     override fun onResume() {
         super.onResume()
-        selected = store.notificationPackages()
+        recipient = if (live) grants.scope() else null
+        selected = if (live) grants.selected(recipient) else store.notificationPackages()
+        message = if (live && recipient == null) "请先配对 Windows，再选择主动通知来源。" else ""
         refresh++
     }
 
     private fun change(app: NotificationApp, checked: Boolean) {
+        if (live) {
+            if (checked && (!app.eligible || selected.size >= 8)) { message = "每次最多授权 8 个可用应用。"; return }
+            val saved = grants.change(recipient, app.packageName, checked)
+            selected = grants.selected(recipient)
+            message = if (saved) "" else "未保存。请检查配对和系统通知授权，重新打开页面。"
+            return
+        }
         val current = store.notificationPackages()
         val next = updateNotificationSelection(current, app, checked)
         if (next != current) {
@@ -90,6 +105,8 @@ class NotificationAppPickerActivity : TrialActivity() {
 private fun NotificationAppPicker(
     catalog: List<NotificationApp>?,
     selected: Set<String>,
+    live: Boolean,
+    message: String,
     onBack: () -> Unit,
     onChange: (NotificationApp, Boolean) -> Unit,
 ) {
@@ -100,17 +117,18 @@ private fun NotificationAppPicker(
     val overLimit = selected.size > 8
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
-        topBar = { SourceTopBar("通知应用", onBack) },
+        topBar = { SourceTopBar(if (live) "主动通知来源" else "通知应用", onBack) },
     ) { padding ->
         Column(
             Modifier.fillMaxSize().padding(padding).padding(horizontal = 16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             Text(
-                "完整应用列表保留在本机。确认发送前，你会看到本次所选应用。",
+                if (live) "勾选即允许把此应用今后的通知自动发到当前配对的 Windows，供控制面订阅。只发应用包名、时间和去重编号，不发标题或正文。请在 Windows 订阅里选择这部手机和对应包名。取消勾选就停止；已发出的事件不能收回。" else "完整应用列表保留在本机。确认发送前，你会看到本次所选应用。",
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
+            if (message.isNotEmpty()) Text(message, color = MaterialTheme.colorScheme.error)
             OutlinedTextField(
                 value = search,
                 onValueChange = { search = it },

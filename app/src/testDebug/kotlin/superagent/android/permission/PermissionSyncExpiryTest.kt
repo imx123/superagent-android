@@ -15,10 +15,7 @@ import superagent.android.policy.PolicySessionKey
 /**
  * The term of an allow on the wire of the permission sync, checked without a device.
  *
- * The wire retimes the grant of one whole capability of one permission object and keeps the
- * reach that grant already has. The checks hold the capture to that: the term of a whole
- * capability becomes a `change_expiry`, and the term of one single resource stays on this
- * device, because it may never become the term of every resource of that capability.
+ * The wire distinguishes one resource from a whole capability and never broadens the edit.
  */
 class PermissionSyncExpiryTest {
 
@@ -57,11 +54,15 @@ class PermissionSyncExpiryTest {
     }
 
     @Test
-    fun theTermOfOneExactResourceIsNeverCarried() {
+    fun theTermOfOneExactResourceKeepsItsTargetAndCausalBase() {
         val result = captureOf(change(revision = 1, subject = "mcp__x__y", expiresAt = end))
 
-        assertTrue(result.records.isEmpty())
-        assertEquals("resource-expiry-is-device-local", result.skipped.single().reason)
+        val record = result.records.single().record
+        assertEquals(PermissionOperation.CHANGE_RESOURCE_EXPIRY, record.operation)
+        assertEquals(listOf("mcp__x__y"), record.resourceScope)
+        assertEquals(end, record.expiry)
+        assertTrue(record.isSendable())
+        assertTrue(result.skipped.isEmpty())
     }
 
     @Test

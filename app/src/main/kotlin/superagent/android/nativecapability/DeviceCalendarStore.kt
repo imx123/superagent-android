@@ -83,7 +83,7 @@ internal class DeviceCalendarStore(context: Context) {
             }.build()
             appContext.contentResolver.query(uri,
                 arrayOf(CalendarContract.Instances.BEGIN, CalendarContract.Instances.END,
-                    CalendarContract.Instances.TITLE, CalendarContract.Instances.ALL_DAY),
+                    CalendarContract.Instances.TITLE, CalendarContract.Instances.ALL_DAY, CalendarContract.Instances.EVENT_ID),
                 "${CalendarContract.Instances.CALENDAR_ID} = ? AND ${CalendarContract.Instances.BEGIN} < ? " +
                     "AND ${CalendarContract.Instances.END} > ?",
                 arrayOf(calendarId.toString(), endMillis.toString(), startMillis.toString()),
@@ -91,7 +91,7 @@ internal class DeviceCalendarStore(context: Context) {
             )?.use { cursor ->
                 while (rows.size < bounded && cursor.moveToNext()) {
                     rows += CalendarEventRow(cursor.getLong(0), cursor.getLong(1),
-                        cursor.getString(2).orEmpty(), cursor.getInt(3) != 0)
+                        cursor.getString(2).orEmpty(), cursor.getInt(3) != 0, cursor.getLong(4))
                 }
             } ?: return null
             rows
@@ -124,6 +124,31 @@ internal class DeviceCalendarStore(context: Context) {
         } catch (failure: Exception) {
             null
         }
+    }
+
+    fun writableCalendar(id: Long): Boolean = id > 0 && hasReadPermission() && hasWritePermission() && runCatching {
+        appContext.contentResolver.query(android.content.ContentUris.withAppendedId(CalendarContract.Calendars.CONTENT_URI,id),
+            arrayOf(CalendarContract.Calendars.CALENDAR_ACCESS_LEVEL),null,null,null)?.use {
+            it.moveToFirst() && it.getInt(0) >= CalendarContract.Calendars.CAL_ACCESS_CONTRIBUTOR
+        } == true
+    }.getOrDefault(false)
+
+    // Restrict editing to ordinary timed, non-recurring events. Never send invitations or modify a series.
+    private val plainEvent = "calendar_id=? AND _id=? AND deleted=0 AND allDay=0 AND " +
+        "coalesce(rrule,'')='' AND coalesce(rdate,'')='' AND original_id IS NULL AND coalesce(hasAttendeeData,0)=0"
+    fun currentEvent(cal: Long, id: Long): CalendarEventDraft? {
+        if(!writableCalendar(cal) || id <= 0) return null
+        return appContext.contentResolver.query(CalendarContract.Events.CONTENT_URI,
+            arrayOf("title","dtstart","dtend","eventTimezone"),plainEvent,arrayOf(cal.toString(),id.toString()),null)?.use {
+            if(!it.moveToFirst() || it.isNull(1) || it.isNull(2)) null else CalendarEventDraft(cal,it.getString(0).orEmpty(),it.getLong(1),it.getLong(2),it.getString(3))
+        }
+    }
+    fun updateEvent(id: Long, old: CalendarEventDraft, next: CalendarEventDraft): Boolean {
+        if(old.calendarId != next.calendarId || !writableCalendar(old.calendarId) || CalendarRules.eventRefusal(next) != null) return false
+        val values = ContentValues().apply { put("title",next.title); put("dtstart",next.startMillis); put("dtend",next.endMillis) }
+        return appContext.contentResolver.update(CalendarContract.Events.CONTENT_URI, values,
+            plainEvent + " AND coalesce(title,'')=? AND dtstart=? AND dtend=? AND coalesce(eventTimezone,'')=?",
+            arrayOf(old.calendarId.toString(),id.toString(),old.title,old.startMillis.toString(),old.endMillis.toString(),old.timeZoneId.orEmpty())) == 1
     }
 
     private fun has(permission: String): Boolean =

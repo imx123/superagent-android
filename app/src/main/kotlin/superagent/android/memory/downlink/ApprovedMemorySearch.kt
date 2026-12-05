@@ -35,11 +35,11 @@ internal class ApprovedMemorySearch(private val store: ApprovedMemoryCache) {
          * Opens the cache of one account of one control plane.
          *
          * The cache lives in the private directory of the app and outside of the backup, and
-         * it is named by the origin of the control plane and by the node, so two accounts
-         * and two nodes never share a cache.
+         * it is named by the verified control plane, node and installation identity,
+         * so accounts and installation epochs never share a cache.
          */
-        fun open(context: Context, origin: String, nodeId: String): ApprovedMemorySearch =
-            ApprovedMemorySearch(ApprovedMemorySqliteCache.open(context.applicationContext, origin, nodeId))
+        fun open(context: Context, account: ApprovedMemoryAccount): ApprovedMemorySearch =
+            ApprovedMemorySearch(ApprovedMemorySqliteCache.open(context.applicationContext, account))
     }
 
     /**

@@ -147,16 +147,14 @@ internal object PolicyManagementModel {
     /**
      * True when a change of the term of this grant may be carried to the control plane.
      *
-     * Only the term of a **whole capability** of a session of the control plane is carried: the
-     * wire retimes the grant of a capability and keeps its reach, and it has no shape for the
-     * term of one single resource. A term of one resource stays on this device, and the screen
-     * says so instead of letting it look like a term of every resource.
+     * Only an identified, canonical grant of a supported capability is syncable. Exact resource
+     * deadlines are not converted to a blanket change; an older hub leaves them in the queue.
      */
     fun canSyncExpiryEdit(grant: PolicyLocalGrant): Boolean =
         grant.session.namespace == PolicySessionNamespace.CANONICAL &&
             PermissionSyncWire.isIdentifier(grant.session.sessionId) &&
             grant.capability in PermissionSyncCapture.SYNCED_CAPABILITIES &&
-            grant.subject == null
+            (grant.subject == null || PermissionSyncWire.isName(grant.subject))
 
     /** The text of the confirmation of a change of the term of one grant. */
     fun expiryText(grant: PolicyLocalGrant, expiresAt: String?, canQueue: Boolean): String =
@@ -166,8 +164,8 @@ internal object PolicyManagementModel {
             "当前：${expiryState(grant)}\n" +
             "改为：${PolicyExpiry.label(expiresAt)}\n" +
             "本机从下一次调用起按新的有效期执行；到期后本机直接拒绝，不回退到更早的授权。" +
-            if (grant.subject != null) {
-                "这是单个资源的期限，只在本机生效，不会同步到控制面，也不会变成整项能力的期限。"
+            if (grant.subject != null && canQueue) {
+                "只变更这一项资源的期限。本机立即生效，控制面支持后同步；其他资源不变。"
             } else if (canQueue) {
                 "控制面支持后会同步为该能力整体的期限变更。"
             } else {
@@ -221,6 +219,7 @@ internal object PolicyManagementModel {
         if (grant.appGroup != null) parts += "appGroup=${grant.appGroup}"
         parts += "资源=" + (if (grant.resources.isEmpty()) "（空）" else grant.resources.joinToString(separator = ","))
         if (grant.expiry != null) parts += "到期=${grant.expiry}"
+        grant.resourceExpiries.forEach { (resource, term) -> parts += "$resource：至 $term" }
         return parts.joinToString(separator = " · ")
     }
 

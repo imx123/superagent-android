@@ -92,6 +92,7 @@ class TrialSourcesActivity : TrialActivity() {
                     onBack = ::finish,
                     onNotificationSettings = ::openNotificationSettings,
                     onPicker = { startActivity(Intent(this, NotificationAppPickerActivity::class.java)) },
+                    onLivePicker = { startActivity(Intent(this, NotificationAppPickerActivity::class.java).putExtra("externalSource", true)) },
                     onReadCalendar = { requestCalendar.launch(Manifest.permission.READ_CALENDAR) },
                     onCalendar = ::chooseCalendar,
                     onCalendarPicker = {
@@ -190,6 +191,7 @@ private fun SourcesPage(
     onBack: () -> Unit,
     onNotificationSettings: () -> Unit,
     onPicker: () -> Unit,
+    onLivePicker: () -> Unit,
     onReadCalendar: () -> Unit,
     onCalendar: (Long) -> Unit,
     onCalendarPicker: () -> Unit,
@@ -205,13 +207,14 @@ private fun SourcesPage(
             verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
             Text(
-                "这里决定助手能读哪些手机资料。每次任务都要你单独勾选并确认发送。",
+                "手工附加的资料每次单独确认。主动通知来源需另外授权，默认关闭。",
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
             SourceSection("通知", notificationState, notificationStatus) {
                 Text("已选 $notificationCount 个应用。通知默认只用应用和时间。", style = MaterialTheme.typography.bodyMedium)
                 FilledTonalButton(onClick = onPicker, modifier = Modifier.fillMaxWidth()) { Text("选择通知应用") }
+                OutlinedButton(onClick = onLivePicker, modifier = Modifier.fillMaxWidth()) { Text("管理主动通知来源") }
                 if (!notificationAllowed) {
                     OutlinedButton(onClick = onNotificationSettings, modifier = Modifier.fillMaxWidth()) {
                         Text("打开系统通知使用权设置")

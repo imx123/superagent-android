@@ -6,8 +6,6 @@ import androidx.sqlite.SQLiteStatement
 import androidx.sqlite.driver.bundled.BundledSQLiteDriver
 import java.io.File
 import java.util.UUID
-import superagent.android.node.NodeDigest
-import superagent.android.policy.PolicyAppScope
 
 /** An account's approved bodies and FTS5 index, committed together in one private SQLite database. */
 internal class ApprovedMemorySqliteCache(private val file: File) : ApprovedMemoryCache {
@@ -222,10 +220,7 @@ internal class ApprovedMemorySqliteCache(private val file: File) : ApprovedMemor
             """.trimIndent(),
         )
 
-        fun open(context: Context, endpoint: String, nodeId: String): ApprovedMemorySqliteCache {
-            val origin = PolicyAppScope.originOf(endpoint)
-            val account = NodeDigest.sha256Hex("superagent.approved.memory.partition.v1|$origin|${nodeId.trim()}")
-            return ApprovedMemorySqliteCache(File(context.noBackupFilesDir, "approved-memory/$account/cache.sqlite"))
-        }
+        fun open(context: Context, account: ApprovedMemoryAccount): ApprovedMemorySqliteCache =
+            ApprovedMemorySqliteCache(File(context.noBackupFilesDir, "approved-memory/${account.partition}/cache.sqlite"))
     }
 }

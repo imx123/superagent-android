@@ -179,6 +179,7 @@ internal class PolicyStore(
         return underTermLimit(
             session,
             capability,
+            subject,
             PolicyEvaluation.decide(session, capability, subject, changes, canonical, configuration, clock),
         )
     }
@@ -193,10 +194,12 @@ internal class PolicyStore(
     private fun underTermLimit(
         session: PolicySessionKey,
         capability: PolicyCapability,
+        subject: String?,
         decision: PolicyDecision,
     ): PolicyDecision {
         if (!decision.allowed) return decision
-        return when (val limit = limits.limitOf(session, capability)) {
+        val checks = listOfNotNull(limits.limitOf(session, capability), subject?.let { limits.subjectLimitOf(session,capability,it) })
+        return checks.fold(decision) { result, limit -> if (!result.allowed) result else when (limit) {
             PolicyTermLimit.Absent -> decision
             // A limit that cannot be read is never read as a limit that is not there.
             PolicyTermLimit.Unknown ->
@@ -209,7 +212,7 @@ internal class PolicyStore(
                     decision
                 }
             }
-        }
+        } }
     }
 
     /**
@@ -236,6 +239,7 @@ internal class PolicyStore(
         session: PolicySessionKey,
         capability: PolicyCapability,
         expiresAt: String?,
+        subject: String? = null,
     ): PolicyTermLimitOutcome {
         if (session.namespace != PolicySessionNamespace.CANONICAL) {
             return PolicyTermLimitOutcome.Refused(PolicyTermLimitRefusal.NOT_A_CANONICAL_SESSION)
@@ -243,7 +247,7 @@ internal class PolicyStore(
         val writer = limitLog
             ?: return PolicyTermLimitOutcome.Refused(PolicyTermLimitRefusal.STORE_UNWRITABLE)
         return synchronized(lock) {
-            writer.put(session, capability, expiresAt, PolicyExpiry.format(clock.nowMillis()))
+            writer.put(session, capability, expiresAt, PolicyExpiry.format(clock.nowMillis()), subject)
         }
     }
 
@@ -285,6 +289,7 @@ internal class PolicyStore(
                     decision = underTermLimit(
                         session,
                         capability,
+                        subject,
                         PolicyEvaluation.decide(
                             session = session,
                             capability = capability,

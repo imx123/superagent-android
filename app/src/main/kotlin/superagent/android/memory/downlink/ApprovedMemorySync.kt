@@ -109,7 +109,9 @@ internal class ApprovedMemorySync(
          * deployment. The credential of the node is the only secret it holds.
          */
         fun open(context: Context, config: NodeConnectionConfig): ApprovedMemorySync {
-            val store = ApprovedMemorySqliteCache.open(context.applicationContext, config.endpoint, config.nodeId)
+            val account = requireNotNull(ApprovedMemoryAccount.current(context)) { "No verified memory account" }
+            require(account.matches(config)) { "Memory account changed" }
+            val store = ApprovedMemorySqliteCache.open(context.applicationContext, account)
             return ApprovedMemorySync(config.nodeId, store, OkHttpApprovedMemoryTransport(config))
         }
     }
@@ -177,6 +179,15 @@ internal class ApprovedMemorySync(
                 }
                 is Attempt.Changed -> continue
                 is Attempt.Failed -> {
+                    if (outcome.code == OkHttpApprovedMemoryTransport.CODE_UNAUTHORIZED) {
+                        // An authenticated refusal is not an outage. Invalidate the committed
+                        // view so that a restart cannot expose the revoked account offline.
+                        publish(ApprovedMemoryPhase.BLOCKED, outcome.code, 0)
+                        val invalidated = token?.let { writer ->
+                            runCatching { store.commit("", emptyList(), writer) }.getOrDefault(false)
+                        } ?: false
+                        return ApprovedMemorySyncResult.failed(outcome.code, if (invalidated) 0 else held)
+                    }
                     publish(ApprovedMemoryPhase.FAILED, outcome.code, held)
                     return ApprovedMemorySyncResult.failed(outcome.code, held)
                 }

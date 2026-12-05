@@ -510,7 +510,7 @@ class PolicyManagementActivity : TrialActivity() {
             revision = conflict.revision,
             capability = conflict.capability,
             grants = conflict.effective.map { grant ->
-                PolicySyncGrantLine(grant.capability, grant.resourceScope, grant.app, grant.appGroup, grant.expiry)
+                PolicySyncGrantLine(grant.capability, grant.resourceScope, grant.app, grant.appGroup, grant.expiry,grant.resourceExpiries)
             },
             branches = PolicyManagementSync.branchLines(conflict),
         )
@@ -1134,7 +1134,7 @@ private fun ConflictViews(
                 revision = conflict.revision,
                 capability = conflict.capability,
                 grants = conflict.effective.map { grant ->
-                    PolicySyncGrantLine(grant.capability, grant.resourceScope, grant.app, grant.appGroup, grant.expiry)
+                    PolicySyncGrantLine(grant.capability, grant.resourceScope, grant.app, grant.appGroup, grant.expiry,grant.resourceExpiries)
                 },
                 branches = PolicyManagementSync.branchLines(conflict),
             )
@@ -1218,6 +1218,7 @@ private fun GrantLines(grants: List<PolicySyncGrantLine>) {
         if (grant.appGroup != null) parts += "appGroup=${grant.appGroup}"
         parts += "资源=" + (if (grant.resources.isEmpty()) "（空）" else grant.resources.joinToString(separator = ","))
         if (grant.expiry != null) parts += "到期=${grant.expiry}"
+        grant.resourceExpiries.forEach { (resource, term) -> parts += "$resource：至 $term" }
         TrialNote(parts.joinToString(separator = " · "), Modifier.padding(start = 12.dp))
     }
 }

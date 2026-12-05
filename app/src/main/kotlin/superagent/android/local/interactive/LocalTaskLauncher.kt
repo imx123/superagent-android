@@ -11,6 +11,11 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import superagent.android.local.LocalTaskController
+import superagent.android.memory.downlink.LocalApprovedMemoryTool
+import superagent.android.nativecapability.AgentResourceTools
+import superagent.android.nativecapability.LocalDeviceToolSwitch.Access
+import superagent.android.worker.AndroidWorkerModelRouteMeta
+import superagent.android.worker.AndroidWorkerOpenAiClient
 import superagent.android.nativecapability.LocalDeviceTool
 import superagent.android.nativecapability.LocalDeviceToolSwitch
 import superagent.android.policy.PolicyLocalBridge
@@ -39,24 +44,50 @@ internal fun interface LocalTaskRunner {
 internal class DeviceLocalTaskRunner(private val context: Context) : LocalTaskRunner {
 
     override suspend fun run(prompt: String): LocalTaskRunOutcome {
-        val store=AndroidWorkerModelStore(context)
-        val source=superagent.android.nativecapability.NativeCapabilityStore(context)
-        // Construct this turn's client from the same decrypted immutable route we compare to the foreground grant.
-        val route=runCatching{store.read()}.getOrNull() ?: return LocalTaskRunOutcome.Failed(MISSING_MODEL, needsModelConfiguration=true)
-        val meta=superagent.android.worker.AndroidWorkerModelRouteMeta(route.provider,route.model,route.baseUrl,route.tlsFingerprint)
-        val selected=source.selectedCalendarId
-        val permit = LocalDeviceToolSwitch.takeNext(LocalDeviceToolSwitch.Binding(selected,meta))
+        val store = AndroidWorkerModelStore(context)
+        val route = runCatching { store.read() }.getOrNull()
+            ?: return LocalTaskRunOutcome.Failed(MISSING_MODEL, needsModelConfiguration = true)
+        val meta = AndroidWorkerModelRouteMeta(route.provider, route.model, route.baseUrl, route.tlsFingerprint)
+        val binding = LocalDeviceToolSwitch.Binding.capture(context, meta)
+        val permit = LocalDeviceToolSwitch.takeNext(binding)
         var controller: LocalTaskController? = null
         return try {
-            val client: ModelClient = superagent.android.worker.AndroidWorkerOpenAiClient(route)
-            val tool = permit?.takeIf { it.get() }?.let { token->LocalDeviceTool.tool(context) {
-                token.get() && source.selectedCalendarId==selected && runCatching{store.readMeta()==meta}.getOrDefault(false)
-            } }
-            val owner = LocalTaskController(tool = tool, policy = PolicyLocalBridge.open(context))
+            val client: ModelClient = AndroidWorkerOpenAiClient(route)
+            val policy = PolicyLocalBridge.open(context)
+            fun active() = permit?.get() == true && runCatching { store.read() == route }.getOrDefault(false)
+            fun enabled(access: Access): Boolean {
+                if (!active() || permit?.access?.contains(access) != true) return false
+                val current = LocalDeviceToolSwitch.Binding.capture(context, meta)
+                return when (access) {
+                    Access.CALENDAR_READ -> current.calendar > 0 && current.calendar == binding.calendar
+                    Access.CALENDAR_WRITE -> current.writableCalendar > 0 && current.writableCalendar == binding.writableCalendar
+                    Access.FILE_READ -> current.files.isNotEmpty() && current.files == binding.files
+                    Access.FILE_WRITE -> current.writableFiles.isNotEmpty() && current.writableFiles == binding.writableFiles
+                    Access.APPROVED_MEMORY -> current.memoryScope != null && current.memoryScope == binding.memoryScope
+                }
+            }
+            fun resourceAccess(name: String): Access? = when (name) {
+                in AgentResourceTools.calendarWriteNames -> Access.CALENDAR_WRITE
+                in AgentResourceTools.fileReadNames -> Access.FILE_READ
+                in AgentResourceTools.fileWriteNames -> Access.FILE_WRITE
+                else -> null
+            }
+            val tools = buildList {
+                if (enabled(Access.CALENDAR_READ)) add(LocalDeviceTool.tool(context) { enabled(Access.CALENDAR_READ) })
+                if (enabled(Access.APPROVED_MEMORY)) {
+                    LocalApprovedMemoryTool.create(context) { enabled(Access.APPROVED_MEMORY) }?.let(::add)
+                }
+                if (permit?.access?.any { it in RESOURCE_ACCESS } == true) {
+                    addAll(AgentResourceTools.tools(context, ::active) { session, name ->
+                        resourceAccess(name)?.let(::enabled) == true && policy.isToolGranted(session, name)
+                    }.filter { tool -> resourceAccess(tool.qualifiedName)?.let(::enabled) == true })
+                }
+            }
+            val owner = LocalTaskController(tools, policy)
             controller = owner
             val task = owner.createTask(client)
-            if (tool != null && permit != null) {
-                tool.gate?.bind(task.sessionId.value)
+            if (tools.isNotEmpty() && permit != null) {
+                tools.forEach { it.gate?.bind(task.sessionId.value) }
                 LocalDeviceToolSwitch.attach(owner, task.sessionId, permit)
             }
             LocalTaskTurnProjection.of(owner.run(task.sessionId, prompt))
@@ -72,7 +103,7 @@ internal class DeviceLocalTaskRunner(private val context: Context) : LocalTaskRu
 
     private companion object {
         const val MISSING_MODEL = "尚未在本机配置模型，请先在下方“模型设置”中保存。"
-        const val UNREADABLE_MODEL = "本机保存的模型设置无法解密，请重新填写并保存。"
+        val RESOURCE_ACCESS = setOf(Access.CALENDAR_WRITE, Access.FILE_READ, Access.FILE_WRITE)
     }
 }
 
@@ -124,6 +155,7 @@ internal class LocalTaskLauncher(
      * job of the run is cancelled afterwards. The result is false when nothing runs.
      */
     fun cancel(): Boolean {
+        LocalDeviceToolSwitch.revoke()
         val cancelled = synchronized(lock) {
             val jobToCancel = job
             if (!session.cancel()) return false

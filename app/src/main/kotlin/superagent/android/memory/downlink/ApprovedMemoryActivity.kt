@@ -75,6 +75,7 @@ class ApprovedMemoryActivity : TrialActivity() {
 
     /** The search of the cache of the account of this device. */
     private var search: ApprovedMemorySearch? = null
+    private var cacheAccount: ApprovedMemoryAccount? = null
 
     /** The enrollment of this device, when there is one. */
     private var enrollment: NodeEnrollment? = null
@@ -246,12 +247,14 @@ class ApprovedMemoryActivity : TrialActivity() {
             null
         }
         val oldPartition = search?.partitionKey
-        enrollment = saved
-        search = if (saved == null) {
-            null
-        } else {
-            ApprovedMemorySearch.open(this, saved.endpoint, saved.nodeId)
+        val account = saved?.let {
+            ApprovedMemoryAccount.current(this)?.takeIf { current ->
+                current.matches(NodeConnectionConfig(it.endpoint, it.nodeId, it.credential, it.tlsFingerprint))
+            }
         }
+        enrollment = saved.takeIf { account != null }
+        cacheAccount = account
+        search = account?.let { ApprovedMemorySearch.open(this, it) }
         if (search?.partitionKey != oldPartition) {
             displayedSyncAt = 0L
             requestedSync = false
@@ -300,6 +303,7 @@ class ApprovedMemoryActivity : TrialActivity() {
     private fun renderState(latest: ApprovedMemoryState) {
         val state = latest.takeIf { it.partitionKey == search?.partitionKey } ?: ApprovedMemoryState.empty()
         val held = runCatching { search?.size() ?: 0 }.getOrNull()
+        if (state.phase == ApprovedMemoryPhase.BLOCKED) results = emptyList()
         if (state.lastSyncAt > displayedSyncAt) {
             displayedSyncAt = state.lastSyncAt
             if (results.isNotEmpty() || requestedSync) {
@@ -339,7 +343,9 @@ class ApprovedMemoryActivity : TrialActivity() {
     /** Searches the local cache. The search never leaves the device. */
     private fun onSearchClicked() {
         val reader = search
-        if (reader == null) {
+        val account = cacheAccount
+        if (reader == null || account == null || !account.mayReadNow(this)) {
+            results = emptyList()
             statusText = "本机尚未接入账号，没有可查的记忆。"
             return
         }
@@ -358,6 +364,12 @@ class ApprovedMemoryActivity : TrialActivity() {
             val target = weak.get() ?: return@execute
             target.main.post {
                 if (target.search !== reader || target.isDestroyed) return@post
+                if (!account.mayReadNow(target)) {
+                    target.results = emptyList()
+                    target.openCache()
+                    target.refresh()
+                    return@post
+                }
                 hits.fold(
                     onSuccess = { found -> target.renderHits(found) },
                     onFailure = {

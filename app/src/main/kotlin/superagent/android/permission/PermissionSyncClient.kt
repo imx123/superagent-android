@@ -83,6 +83,8 @@ internal interface PermissionSyncPolicy {
         expiresAt: String?,
     ): Boolean = false
 
+    fun limitResourceExpiry(session: PolicySessionKey, capability: PolicyCapability, subject: String, expiresAt: String?): Boolean = false
+
     /**
      * The moment the policy of this device reads the time from.
      *
@@ -213,6 +215,7 @@ internal class PermissionSyncClient(
 
     /** True while the client runs. */
     private val running = AtomicBoolean(false)
+    private var exactExpirySupported = false
     private val closed = AtomicBoolean(false)
 
     /** The thread of the client. */
@@ -407,6 +410,8 @@ internal class PermissionSyncClient(
                     block(CODE_HISTORY_GAP)
                     return false
                 }
+                exactExpirySupported = answer.value.exactResourceExpiry
+                store.observeExactExpiry(exactExpirySupported)
                 applyPull(answer.value)
                 // Whether the control plane speaks the restrict-only operation is a fact about
                 // the control plane, so it is written down: a change of that operation is only
@@ -467,7 +472,7 @@ internal class PermissionSyncClient(
         for ((key, records) in changes) {
             // Preserve the existing rule for whole-capability operations. A historical revoke
             // followed by an expansion within this pull must not become a new local denial.
-            records.lastOrNull { it.operation != PermissionOperation.REVOKE_RESOURCE }?.let(::applyRemoteChange)
+            records.lastOrNull { it.operation != PermissionOperation.REVOKE_RESOURCE && it.operation != PermissionOperation.CHANGE_RESOURCE_EXPIRY }?.let(::applyRemoteChange)
             val stillGranted = scopes[key.first]?.effective.orEmpty()
                 .filter { it.capability == key.second && it.app == null && it.appGroup == null }
                 .flatMap { it.resourceScope }.toSet()
@@ -573,7 +578,7 @@ internal class PermissionSyncClient(
             }
             if (grant == null || entry.subject !in grant.resourceScope) continue
             val authority = PolicyAuthority.of(entry.priorAuthority) ?: continue
-            val expiry = stricterExpiry(entry.priorExpiresAt, grant.expiry)
+            val expiry = stricterExpiry(entry.priorExpiresAt, stricterExpiry(grant.expiry, grant.resourceExpiries[entry.subject]))
             if (expiry != null && (PolicyExpiry.millisOf(expiry) ?: 0L) <= policy.nowMillis()) continue
             policy.restoreAfterConflictResolution(session, capability, entry.subject, authority, expiry)
         }
@@ -601,7 +606,14 @@ internal class PermissionSyncClient(
                 }
                 val held = policy.allowedSubjects(session, capability)
                 val stricter = policy.limitExpiryByControlPlane(session, capability, grant?.expiry)
-                if (stricter && held.isNotEmpty()) stopWork(sessionId)
+                var resourceStricter = false
+                if (exactExpirySupported && grant != null) {
+                    // Removed resources keep their ceiling; a fresh, explicit grant clears a previous deadline.
+                    for (resource in grant.resourceScope.toSet() + grant.resourceExpiries.keys) {
+                        if (policy.limitResourceExpiry(session, capability, resource, grant.resourceExpiries[resource])) resourceStricter = true
+                    }
+                }
+                if ((stricter || resourceStricter) && held.isNotEmpty()) stopWork(sessionId)
             }
         }
     }
@@ -698,9 +710,12 @@ internal class PermissionSyncClient(
         // Keep later sequence numbers out of this request in case the advertised operation is refused.
         var batch = if (exactIndex < 0) ready else ready.take(exactIndex + if (supported) 1 else 0)
         if (expiryIndex >= 0 && !expirySupported) batch = batch.take(expiryIndex)
+        val exactExpiryIndex = ready.indexOfFirst { it.record.operation == PermissionOperation.CHANGE_RESOURCE_EXPIRY }
+        if (exactExpiryIndex >= 0) batch = batch.take(exactExpiryIndex + if (exactExpirySupported) 1 else 0)
         if (batch.isEmpty()) {
             if (!supported) code = CODE_EXACT_REVOKE_UNSUPPORTED
             if (!expirySupported) code = CODE_CHANGE_EXPIRY_UNSUPPORTED
+            if (exactExpiryIndex == 0 && !exactExpirySupported) code = "resource-expiry-unsupported"
             publish()
             return
         }
@@ -760,6 +775,13 @@ internal class PermissionSyncClient(
             // operation answers. An answer that says there is no grant of that capability to
             // retime is not that answer: it is a real refusal and it keeps the behaviour every
             // other change has always had.
+            if (pending.record.operation == PermissionOperation.CHANGE_RESOURCE_EXPIRY &&
+                outcome.code in setOf(PermissionOutcomeCode.INVALID_RECORD, PermissionOutcomeCode.SCHEMA_INCOMPATIBLE)) {
+                exactExpirySupported = false
+                store.observeExactExpiry(false)
+                code = "resource-expiry-unsupported"
+                continue
+            }
             if (pending.record.operation == PermissionOperation.CHANGE_EXPIRY &&
                 (outcome.code == PermissionOutcomeCode.INVALID_RECORD ||
                     outcome.code == PermissionOutcomeCode.SCHEMA_INCOMPATIBLE)
@@ -975,6 +997,13 @@ internal class PolicyStoreSyncBridge(
         )
         return result is PolicyWriteResult.Recorded
     }
+
+    override fun limitResourceExpiry(session: PolicySessionKey, capability: PolicyCapability, subject: String, expiresAt: String?): Boolean =
+        when (store.limitExpiryByControlPlane(session, capability, expiresAt, subject)) {
+            PolicyTermLimitOutcome.Stricter -> true
+            PolicyTermLimitOutcome.Unchanged -> false
+            is PolicyTermLimitOutcome.Refused -> error("Cannot persist resource deadline")
+        }
 
     override fun limitExpiryByControlPlane(
         session: PolicySessionKey,

@@ -82,6 +82,31 @@ class LocalToolGateTest {
         }
     }
 
+    @Test
+    fun grantedMultiToolTurnReachesTheExplicitConfirmationAdapter() = runBlocking {
+        val calendar = RecordingGate()
+        val file = RecordingGate()
+        var confirmed = false
+        val name = "mcp__synthetic_file_write__run"
+        val write = LocalTool(name, functionTools("synthetic_file_write") {
+            tool("run", "A synthetic adapter with its own confirmation.", readOnly = false) {
+                confirmed = true // Stands in for the trusted foreground UI. No actual writes.
+                """{"status":"confirmed-synthetic"}"""
+            }
+        }, file)
+        LocalTaskController(listOf(tool(calendar), write), PolicyLocalBridge.inMemory()).use { controller ->
+            val model = ToolCallingModel(arguments, name)
+            val task = controller.createTask(model)
+            calendar.bind(task.sessionId.value)
+            file.bind(task.sessionId.value)
+            controller.grant(task.sessionId)
+            controller.run(task.sessionId, "propose a synthetic edit")
+            assertEquals(listOf(task.sessionId.value to arguments), file.invocations)
+            assertTrue(calendar.invocations.isEmpty())
+            assertTrue("The runtime blocked the trusted confirmation adapter: ${model.toolOutput}", confirmed)
+        }
+    }
+
     private fun tool(gate: RecordingGate): LocalTool = LocalTool(
         qualifiedName = qualifiedTool,
         provider = functionTools("device") {
@@ -109,7 +134,7 @@ class LocalToolGateTest {
     }
 
     /** A model that reads the schema of the tool, calls it and ends the turn. */
-    private class ToolCallingModel(private val arguments: String) : ModelClient {
+    private class ToolCallingModel(private val arguments: String, private val name: String = QUALIFIED) : ModelClient {
         private var stage = 0
 
         /** What the model saw as the result of the tool. */
@@ -121,9 +146,9 @@ class LocalToolGateTest {
                 0 -> ModelEvent.ToolCall(
                     "call-1",
                     "read_file",
-                    """{"path":"/mcp/tools/$QUALIFIED/schema.json"}""",
+                    """{"path":"/mcp/tools/$name/schema.json"}""",
                 )
-                1 -> ModelEvent.ToolCall("call-2", QUALIFIED, arguments)
+                1 -> ModelEvent.ToolCall("call-2", name, arguments)
                 else -> {
                     toolOutput = request.messages.lastOrNull { it.role == "tool" }?.content.orEmpty()
                     ModelEvent.ToolCall("call-3", "finish", """{"response":"done"}""")

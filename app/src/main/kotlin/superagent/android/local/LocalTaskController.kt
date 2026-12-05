@@ -18,6 +18,7 @@ import cc.noharry.agent.vfs.VfsPath
 import cc.noharry.agent.vfs.VfsSourceResolver
 import cc.noharry.agent.vfs.VfsWorkspaceManifest
 import java.util.UUID
+import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -51,9 +52,15 @@ internal class UnknownLocalSession : IllegalArgumentException("The local session
  * exactly the same.
  */
 internal class LocalTaskController(
-    private val tool: LocalTool?,
+    registeredTools: List<LocalTool>,
     private val policy: PolicyLocalBridge = PolicyLocalBridge.inMemory(),
 ) : AutoCloseable {
+    constructor(tool: LocalTool?, policy: PolicyLocalBridge = PolicyLocalBridge.inMemory()) :
+        this(listOfNotNull(tool), policy)
+
+    private val tools = registeredTools.associateBy(LocalTool::qualifiedName).also {
+        require(it.size == registeredTools.size) { "A local tool was registered more than once" }
+    }
     private data class Session(
         val runtime: AgentRuntime,
         val thread: AgentThread,
@@ -64,16 +71,16 @@ internal class LocalTaskController(
     private var closed = false
 
     /** True when the tasks of this controller carry a tool that may be granted. */
-    val hasTool: Boolean get() = tool != null
+    val hasTool: Boolean get() = tools.isNotEmpty()
 
     fun createTask(model: ModelClient): LocalTask = synchronized(lock) {
         check(!closed) { "The local task controller is closed" }
         val task = LocalTask(LocalTaskId(UUID.randomUUID().toString()), LocalSessionId(UUID.randomUUID().toString()))
-        val hook = LocalPolicyHook(task.sessionId, tool?.qualifiedName, policy.gate, tool?.gate)
+        val hook = LocalPolicyHook(task.sessionId, tools, policy.gate)
         val builder = AgentRuntimeBuilder.create().model(model)
         // A task without a tool registers no tool at all, so the runtime of the task cannot
         // call a backend tool even when the model asks for one.
-        val prepared = tool?.let { builder.tools(it.provider) } ?: builder
+        val prepared = tools.values.map { it.provider }.distinct().fold(builder) { next, provider -> next.tools(provider) }
         val runtime = prepared
             .virtualWorkspace(toolSchemaWorkspace())
             .hook(hook)
@@ -128,10 +135,10 @@ internal class LocalTaskController(
      */
     private fun setToolGrant(sessionId: LocalSessionId, granted: Boolean) {
         synchronized(lock) { session(sessionId) }
-        val qualified = tool?.qualifiedName
-            ?: throw IllegalStateException("The local task carries no tool that could be granted")
-        val result = policy.setToolGrant(sessionId.value, qualified, granted)
-        check(result is PolicyWriteResult.Recorded) { "The local tool permission could not be saved" }
+        check(tools.isNotEmpty()) { "The local task carries no tool that could be granted" }
+        // A refusal during revocation must not prevent attempting to revoke the remaining tools.
+        val results = tools.keys.map { policy.setToolGrant(sessionId.value, it, granted) }
+        check(results.all { it is PolicyWriteResult.Recorded }) { "The local tool permission could not be saved" }
     }
 
     private fun session(sessionId: LocalSessionId): Session = sessions[sessionId] ?: throw UnknownLocalSession()
@@ -150,12 +157,10 @@ internal class LocalTaskController(
  */
 private class LocalPolicyHook(
     private val sessionId: LocalSessionId,
-    private val qualifiedTool: String?,
+    private val tools: Map<String, LocalTool>,
     private val gate: PolicyGate,
-    /** The gate of a tool that reads this device, or null when the tool does no device work. */
-    private val deviceGate: LocalToolGate? = null,
 ) : RuntimeHook {
-    private val schemaPath = qualifiedTool?.let { "/mcp/tools/$it/schema.json" }
+    private val schemaPaths = tools.keys.mapTo(mutableSetOf()) { "/mcp/tools/$it/schema.json" }
 
     override suspend fun onPreToolUse(call: ToolUse, context: HookContext): HookDecision {
         if (context.sessionId != sessionId.value) return HookDecision.Deny(reason = "Unknown local session")
@@ -167,16 +172,21 @@ private class LocalPolicyHook(
             else -> false
         }
         if (internalOperation) return HookDecision.Allow()
-        val grantedTool = call.source == ToolSource.BACKEND &&
-            qualifiedTool != null &&
-            call.toolName == qualifiedTool &&
-            isToolGranted()
-        if (!grantedTool) return HookDecision.Deny(reason = "The local session has no grant for this tool")
+        val tool = if (call.source == ToolSource.BACKEND) tools[call.toolName] else null
+        if (tool == null || !isToolGranted(tool.qualifiedName)) {
+            return HookDecision.Deny(reason = "The local session has no grant for this tool")
+        }
         // The device work happens here, right before the tool of the runtime runs, so the
         // permission of the operating system and the grant of the user are checked at the
         // moment of the call. The gate answers with a result or with a refusal and it never
         // throws into the runtime.
-        deviceGate?.let { device -> runCatching { device.invoke(sessionId.value, call.argumentsJson) } }
+        try {
+            tool.gate?.invoke(sessionId.value, call.argumentsJson)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            return HookDecision.Deny(reason = "The local tool could not verify or complete its request")
+        }
         return HookDecision.Allow()
     }
 
@@ -186,8 +196,7 @@ private class LocalPolicyHook(
      * The answer comes from the store, so a revoke that the user of this device made is
      * effective right away, even for a turn that is already running.
      */
-    private fun isToolGranted(): Boolean {
-        val qualified = qualifiedTool ?: return false
+    private fun isToolGranted(qualified: String): Boolean {
         val session = PolicySessionKey.localOrNull(sessionId.value) ?: return false
         return gate.decide(session, PolicyCapability.LOCAL_TOOL, qualified).allowed
     }
@@ -202,7 +211,7 @@ private class LocalPolicyHook(
     private fun readsToolSchema(arguments: String): Boolean {
         val values = runCatching { Json.parseToJsonElement(arguments) as? JsonObject }.getOrNull()
         val path = (values?.get("path") as? JsonPrimitive)?.content ?: return false
-        val expected = schemaPath ?: return path.startsWith("/mcp/tools/") && path.endsWith("/schema.json")
-        return path == expected
+        return if (schemaPaths.isEmpty()) path.startsWith("/mcp/tools/") && path.endsWith("/schema.json")
+        else path in schemaPaths
     }
 }

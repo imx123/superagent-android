@@ -46,6 +46,8 @@ internal interface PolicyTermLimits {
     /** The limit of one capability of one session. */
     fun limitOf(session: PolicySessionKey, capability: PolicyCapability): PolicyTermLimit
 
+    fun subjectLimitOf(session: PolicySessionKey, capability: PolicyCapability, subject: String): PolicyTermLimit = PolicyTermLimit.Absent
+
     /** A store that holds no limit at all. */
     companion object {
         fun none(): PolicyTermLimits = object : PolicyTermLimits {
@@ -93,12 +95,15 @@ internal object PolicyTermLimitRefusal {
  */
 internal class FilePolicyTermLimitLog(private val file: File) : PolicyTermLimits {
 
-    override fun limitOf(session: PolicySessionKey, capability: PolicyCapability): PolicyTermLimit {
+    override fun limitOf(session: PolicySessionKey, capability: PolicyCapability): PolicyTermLimit = readLimit(session, capability, null)
+    override fun subjectLimitOf(session: PolicySessionKey, capability: PolicyCapability, subject: String): PolicyTermLimit = readLimit(session, capability, subject)
+
+    private fun readLimit(session: PolicySessionKey, capability: PolicyCapability, subject: String?): PolicyTermLimit {
         val lines = readLines() ?: return PolicyTermLimit.Unknown
         var limit: PolicyTermLimit = PolicyTermLimit.Absent
         for (line in lines) {
-            val entry = parse(line) ?: continue
-            if (entry.session != session.storageKey || entry.capability != capability.wire) continue
+            val entry = parse(line) ?: return PolicyTermLimit.Unknown
+            if (entry.subject != subject || entry.session != session.storageKey || entry.capability != capability.wire) continue
             limit = when (val expiresAt = entry.expiresAt) {
                 null -> PolicyTermLimit.Absent
                 else -> PolicyTermLimit.Until(expiresAt)
@@ -118,18 +123,21 @@ internal class FilePolicyTermLimitLog(private val file: File) : PolicyTermLimits
         capability: PolicyCapability,
         expiresAt: String?,
         at: String,
+        subject: String? = null,
     ): PolicyTermLimitOutcome {
         if (expiresAt != null && !PolicyExpiry.isInstant(expiresAt)) {
             return PolicyTermLimitOutcome.Refused(PolicyTermLimitRefusal.EXPIRY_INVALID)
         }
-        val previous = when (val limit = limitOf(session, capability)) {
+        val previous = when (val limit = readLimit(session, capability, subject)) {
             PolicyTermLimit.Absent -> null
             PolicyTermLimit.Unknown -> return PolicyTermLimitOutcome.Refused(PolicyTermLimitRefusal.STORE_UNWRITABLE)
             is PolicyTermLimit.Until -> PolicyExpiry.millisOf(limit.expiresAt)
         }
         val next = expiresAt?.let { PolicyExpiry.millisOf(it) }
+        if (next == previous) return PolicyTermLimitOutcome.Unchanged
         val body = "{\"session\":" + quote(session.storageKey) +
             ",\"capability\":" + quote(capability.wire) +
+            (subject?.let { ",\"subject\":" + quote(it) } ?: "") +
             ",\"expiresAt\":" + (expiresAt?.let { quote(it) } ?: "null") +
             ",\"at\":" + quote(at) + "}"
         val lines = readLines()
@@ -171,7 +179,7 @@ internal class FilePolicyTermLimitLog(private val file: File) : PolicyTermLimits
         val last = LinkedHashMap<String, String>()
         for (line in lines) {
             val entry = parse(line) ?: continue
-            last[entry.session + "\u0000" + entry.capability] = line
+            last[entry.session + "\u0000" + entry.capability + "\u0000" + (entry.subject ?: "")] = line
         }
         return last.values.joinToString(separator = "\n", postfix = "\n")
     }
@@ -205,18 +213,19 @@ internal class FilePolicyTermLimitLog(private val file: File) : PolicyTermLimits
         val session = root.text("session") ?: return null
         val capability = root.text("capability") ?: return null
         if (PolicyCapability.of(capability) == null) return null
-        val expiresAt = if ("expiresAt" in root) {
+        val expiresAt = if ("expiresAt" in root && root["expiresAt"] != kotlinx.serialization.json.JsonNull) {
             val text = root.text("expiresAt") ?: return null
             if (!PolicyExpiry.isInstant(text)) return null
             text
         } else {
             null
         }
-        return Entry(session, capability, expiresAt)
+        val subject = if ("subject" in root) root.text("subject") ?: return null else null
+        return Entry(session, capability, expiresAt, subject)
     }
 
     /** One limit as it is written. */
-    private data class Entry(val session: String, val capability: String, val expiresAt: String?)
+    private data class Entry(val session: String, val capability: String, val expiresAt: String?, val subject: String?)
 
     companion object {
         /** The name of the file that holds the limits of one scope. */
