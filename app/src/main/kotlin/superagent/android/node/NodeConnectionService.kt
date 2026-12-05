@@ -167,7 +167,7 @@ class NodeConnectionService : Service() {
             return START_STICKY
         }
         // A null intent means the platform restarted the service after it was killed.
-        val failure = run(restarting = intent == null)
+        val failure = run(restarting = intent == null || intent.action == ACTION_RESTORE)
         if (failure != null) {
             shutdown(failure)
             return START_NOT_STICKY
@@ -219,10 +219,7 @@ class NodeConnectionService : Service() {
      */
     private fun run(restarting: Boolean): String? {
         if (restarting) {
-            if (!isUserEnabled()) {
-                // The user stopped the node, so it must not come back.
-                return NodeServiceStatus.NOT_ENABLED
-            }
+            if (!NodeResumeGate.mayRestore(isUserEnabled(), alreadyRunning = false)) return NodeServiceStatus.NOT_ENABLED
         } else {
             setUserEnabled(applicationContext, true)
         }
@@ -696,6 +693,7 @@ class NodeConnectionService : Service() {
 
         /** The action of the start command. */
         private const val ACTION_START = "superagent.android.node.action.START"
+        private const val ACTION_RESTORE = "superagent.android.node.action.RESTORE"
 
         /** The action of the stop command, used by the button of the notification. */
         private const val ACTION_STOP = "superagent.android.node.action.STOP"
@@ -724,6 +722,7 @@ class NodeConnectionService : Service() {
         /** The statuses that end the node, because the client cannot recover from them. */
         private val FATAL_STATUSES = setOf(
             NodeStatusText.CREDENTIAL_REJECTED,
+            NodeStatusText.TRUST_REJECTED,
             NodeStatusText.CONFIGURATION_REJECTED,
             NodeStatusText.PROTOCOL_ERROR,
             NodeStatusText.INVALID_CONFIGURATION,
@@ -765,10 +764,19 @@ class NodeConnectionService : Service() {
          *
          * Returns false when the system refused the start, so the caller can tell the user.
          */
-        internal fun start(context: Context): Boolean {
+        internal fun start(context: Context): Boolean = requestStart(context, ACTION_START)
+
+        /** Saving a pairing is not consent to run a Worker. Recheck the durable opt-in and stop epoch
+         * on delivery too, so a queued foreground restore cannot undo an explicit stop. */
+        internal fun resumeFromForeground(context: Context) {
+            if (!NodeResumeGate.mayRestore(preferences(context).getBoolean(KEY_USER_ENABLED, false), serviceAlive)) return
+            requestStart(context, ACTION_RESTORE)
+        }
+
+        private fun requestStart(context: Context, action: String): Boolean {
             val app = context.applicationContext
             val intent = Intent(app, NodeConnectionService::class.java)
-                .setAction(ACTION_START)
+                .setAction(action)
                 .putExtra(EXTRA_STOP_EPOCH, stopEpoch.get())
             return try {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {

@@ -387,6 +387,7 @@ private class NodeConnectionState(
         // by the service and the page only shows it.
         memoryObserver = MemoryCandidateStatus.observe { state -> renderMemoryState(state) }
         applyPendingAction()
+        NodeConnectionService.resumeFromForeground(context)
     }
 
     /** The page leaves the foreground: the subscriptions are gone, the service keeps running. */
@@ -565,8 +566,12 @@ private class NodeConnectionState(
             setStatus("提示：证书指纹必须是 64 位十六进制的 SHA-256 值。")
             return false
         }
+        val next = NodeEnrollment(endpoint, nodeId, credential, fingerprint)
+        val prior = runCatching { store.read() }.getOrNull()
         try {
-            store.write(NodeEnrollment(endpoint, nodeId, credential, fingerprint))
+            store.write(next)
+            // Save alone must never run a Worker on new credentials or keep an old connection alive.
+            if (prior != next && (prior != null || NodeConnectionService.snapshot().running)) haltService()
         } catch (failure: Exception) {
             setStatus("提示：凭据保存失败（${failure.javaClass.simpleName}）。")
             return false
@@ -1043,7 +1048,7 @@ private fun NodeConnectionPage(
                 OutlinedTextField(
                     value = fingerprintText,
                     onValueChange = onFingerprint,
-                    label = { Text("证书 SHA-256 指纹（可选，64 位十六进制）") },
+                    label = { Text("证书 SHA-256 指纹（64 位十六进制，请与 Windows 核对）") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                 )

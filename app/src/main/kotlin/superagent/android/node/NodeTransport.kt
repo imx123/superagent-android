@@ -194,6 +194,7 @@ internal enum class NodeFailureReason {
 
     /** The endpoint or the node identity was refused. */
     CONFIGURATION,
+    TRUST,
 
     /** The control plane answered something this client cannot use. */
     PROTOCOL,
@@ -429,7 +430,7 @@ internal class OkHttpNodeTransport(private val config: NodeConnectionConfig) : N
             call.execute()
         } catch (failure: IOException) {
             calls.remove(call)
-            throw NodeTransportException(NodeFailureReason.NETWORK)
+            throw NodeTransportException(if (NodeTls.trustFailure(failure)) NodeFailureReason.TRUST else NodeFailureReason.NETWORK)
         }
         if (!response.isSuccessful) {
             val body = readPrefix(response)
