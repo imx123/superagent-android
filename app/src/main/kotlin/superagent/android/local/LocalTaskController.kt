@@ -97,7 +97,13 @@ internal class LocalTaskController(
 
     fun grant(sessionId: LocalSessionId) = setToolGrant(sessionId, true)
 
-    fun revoke(sessionId: LocalSessionId) = setToolGrant(sessionId, false)
+    fun revoke(sessionId: LocalSessionId) {
+        try {
+            setToolGrant(sessionId, false)
+        } finally {
+            closeGates()
+        }
+    }
 
     suspend fun run(sessionId: LocalSessionId, input: String): TurnResult {
         val thread = synchronized(lock) { session(sessionId).thread }
@@ -110,7 +116,12 @@ internal class LocalTaskController(
             closed = true
             sessions.values.map { it.runtime }.also { sessions.clear() }
         }
+        closeGates()
         runtimes.forEach { it.close() }
+    }
+
+    private fun closeGates() {
+        tools.values.mapNotNull(LocalTool::gate).distinct().forEach { runCatching { it.close() } }
     }
 
     // Runtime v0.5.0 needs a VFS for its virtual tool-schema read. An empty mount table

@@ -17,6 +17,9 @@ import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.foundation.layout.Box
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
@@ -41,6 +44,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import superagent.android.phone.StateMark
 import superagent.android.phone.TrialActivity
+import superagent.android.phone.TrialSheet
 import superagent.android.phone.TrialTheme
 import superagent.android.phone.WorkState
 
@@ -53,6 +57,7 @@ class NotificationAppPickerActivity : TrialActivity() {
     private var message by mutableStateOf("")
     private var refresh by mutableIntStateOf(0)
     private var selected by mutableStateOf(emptySet<String>())
+    private var sourceModes by mutableStateOf(emptyMap<String, NoticeMode>())
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -65,10 +70,12 @@ class NotificationAppPickerActivity : TrialActivity() {
                 NotificationAppPicker(
                     catalog = catalog,
                     selected = selected,
+                    sourceModes = sourceModes,
                     live = live,
                     message = message,
                     onBack = ::finish,
                     onChange = ::change,
+                    onMode = ::changeMode,
                 )
             }
         }
@@ -77,19 +84,25 @@ class NotificationAppPickerActivity : TrialActivity() {
     override fun onResume() {
         super.onResume()
         recipient = if (live) grants.scope() else null
-        selected = if (live) grants.selected(recipient) else store.notificationPackages()
+        sourceModes = if (live) grants.modes(recipient) else emptyMap()
+        selected = if (live) sourceModes.keys else store.notificationPackages()
         message = if (live && recipient == null) "请先配对 Windows，再选择主动通知来源。" else ""
         refresh++
     }
 
-    private fun change(app: NotificationApp, checked: Boolean) {
-        if (live) {
-            if (checked && (!app.eligible || selected.size >= 8)) { message = "每次最多授权 8 个可用应用。"; return }
-            val saved = grants.change(recipient, app.packageName, checked)
-            selected = grants.selected(recipient)
-            message = if (saved) "" else "未保存。请检查配对和系统通知授权，重新打开页面。"
+    private fun changeMode(app: NotificationApp, mode: NoticeMode) {
+        if (mode != NoticeMode.Off && (!app.eligible || app.packageName !in selected && selected.size >= 8)) {
+            message = "最多授权 8 个可用应用。"
             return
         }
+        if ((sourceModes[app.packageName] ?: NoticeMode.Off) == mode) return
+        val saved = grants.change(recipient, app.packageName, mode)
+        sourceModes = grants.modes(recipient)
+        selected = sourceModes.keys
+        message = if (saved) "" else "未保存。请检查配对和系统通知授权，重新打开页面。"
+    }
+
+    private fun change(app: NotificationApp, checked: Boolean) {
         val current = store.notificationPackages()
         val next = updateNotificationSelection(current, app, checked)
         if (next != current) {
@@ -100,15 +113,44 @@ class NotificationAppPickerActivity : TrialActivity() {
     }
 }
 
+@Composable
+private fun SourceModeMenu(app: NotificationApp, selected: NoticeMode, change: (NotificationApp, NoticeMode) -> Unit) {
+    var open by remember { mutableStateOf(false) }
+    var confirmation by remember { mutableStateOf<NoticeMode?>(null) }
+    Box {
+        TextButton(onClick = { open = true }) { Text(selected.caption) }
+        DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
+            NoticeMode.entries.filter { app.eligible || it == NoticeMode.Off }.forEach { mode ->
+                DropdownMenuItem(text = { Text(mode.caption) }, onClick = {
+                    open = false
+                    if (mode > selected && mode >= NoticeMode.Title) confirmation = mode else change(app, mode)
+                })
+            }
+        }
+    }
+    confirmation?.let { mode ->
+        TrialSheet(
+            title = "允许自动发送${mode.caption}？",
+            dismiss = { confirmation = null },
+            actionLabel = "允许",
+            action = { confirmation = null; change(app, mode) },
+        ) {
+            Text("${app.label}（${app.packageName}）发布的新通知，符合公开和敏感过滤条件时，可能把${mode.caption}发送到当前配对的 Windows，并进入订阅指定的会话。通知已发送后不能撤回。")
+        }
+    }
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun NotificationAppPicker(
     catalog: List<NotificationApp>?,
     selected: Set<String>,
+    sourceModes: Map<String, NoticeMode>,
     live: Boolean,
     message: String,
     onBack: () -> Unit,
     onChange: (NotificationApp, Boolean) -> Unit,
+    onMode: (NotificationApp, NoticeMode) -> Unit,
 ) {
     var search by rememberSaveable { mutableStateOf("") }
     val rows = remember(catalog, selected, search) {
@@ -124,7 +166,7 @@ private fun NotificationAppPicker(
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             Text(
-                if (live) "勾选即允许把此应用今后的通知自动发到当前配对的 Windows，供控制面订阅。只发应用包名、时间和去重编号，不发标题或正文。请在 Windows 订阅里选择这部手机和对应包名。取消勾选就停止；已发出的事件不能收回。" else "完整应用列表保留在本机。确认发送前，你会看到本次所选应用。",
+                if (live) "默认关闭。在 Windows 订阅选择这部手机和对应包名。开启公开标题或正文后，系统允许公开的内容可能自动发送到 Windows 并进入订阅会话，已发出的内容不能收回。实际发送范围取两端较严格的一项。" else "完整应用列表保留在本机。确认发送前，你会看到本次所选应用。",
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -173,12 +215,12 @@ private fun NotificationAppPicker(
                             val checked = app.packageName in selected
                             Row(
                                 modifier = Modifier.fillMaxWidth().heightIn(min = 60.dp)
-                                    .toggleable(checked, role = Role.Checkbox) { onChange(app, it) }
+                                    .then(if (live) Modifier else Modifier.toggleable(checked, role = Role.Checkbox) { onChange(app, it) })
                                     .padding(horizontal = 14.dp, vertical = 8.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(12.dp),
                             ) {
-                                Checkbox(checked = checked, onCheckedChange = null)
+                                if (!live) Checkbox(checked = checked, onCheckedChange = null)
                                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                     Text(app.label, style = MaterialTheme.typography.titleSmall)
                                     Text(
@@ -188,6 +230,7 @@ private fun NotificationAppPicker(
                                         else MaterialTheme.colorScheme.error,
                                     )
                                 }
+                                if (live) SourceModeMenu(app, sourceModes[app.packageName] ?: NoticeMode.Off, onMode)
                             }
                         }
                     }

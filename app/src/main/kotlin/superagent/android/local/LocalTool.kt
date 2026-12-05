@@ -11,7 +11,10 @@ import cc.noharry.agent.spi.ToolProvider
  * operating system permission and the check of the grant of the user are made at the moment of
  * the call and not at the moment the turn started.
  */
-internal interface LocalToolGate {
+internal interface LocalToolGate : AutoCloseable {
+    /** Device operations can retain temporary handles for a turn, never beyond revoke or close. */
+    override fun close() = Unit
+
 
     /** Binds the gate to the one session that may use it. */
     fun bind(sessionId: String)

@@ -124,6 +124,46 @@ class HostNotificationListenerService : NotificationListenerService() {
         }
     }
 
+    internal fun activeExternalNotice(notice: ExternalNotice): StatusBarNotification? = runCatching {
+        activeNotifications?.firstOrNull {
+            it.user == android.os.Process.myUserHandle() && it.packageName == notice.packageName &&
+                it.postTime.toString() == notice.postedAt && externalId(it) == notice.eventId
+        }
+    }.getOrNull()
+
+    private fun externalId(item: StatusBarNotification): String? =
+        ExternalNotice.create(item.packageName,packageName,item.key,item.postTime,
+            (item.notification.flags and Notification.FLAG_GROUP_SUMMARY) != 0)?.eventId
+
+    /** Read text only for an exact still-active notice and only from its public/redacted projection. */
+    internal fun externalPublicContent(notice: ExternalNotice, mode: NoticeMode): NoticeContent? {
+        if (mode < NoticeMode.Title) return null
+        return runCatching {
+            val live = activeExternalNotice(notice) ?: return null
+            val ranking = Ranking()
+            if (!currentRanking.getRanking(live.key, ranking)) return null
+            val raw = live.notification
+            if (raw.visibility == Notification.VISIBILITY_SECRET ||
+                ranking.lockscreenVisibilityOverride == Notification.VISIBILITY_SECRET ||
+                raw.category in setOf(Notification.CATEGORY_SYSTEM, Notification.CATEGORY_SERVICE,
+                    Notification.CATEGORY_STATUS, Notification.CATEGORY_ERROR)) return null
+            val app = packageManager.getApplicationInfo(notice.packageName, 0)
+            if ((app.flags and (android.content.pm.ApplicationInfo.FLAG_SYSTEM or
+                android.content.pm.ApplicationInfo.FLAG_UPDATED_SYSTEM_APP)) != 0) return null
+            val publicView = raw.publicVersion?.takeUnless { it.visibility == Notification.VISIBILITY_SECRET }
+                ?: raw.takeIf {
+                    raw.publicVersion == null && raw.visibility == Notification.VISIBILITY_PUBLIC &&
+                        ranking.lockscreenVisibilityOverride != Notification.VISIBILITY_PRIVATE
+                } ?: return null
+            val extras = publicView.extras ?: return null
+            val title = extras.getCharSequence(Notification.EXTRA_TITLE)
+            val body = if (mode == NoticeMode.Full)
+                extras.getCharSequence(Notification.EXTRA_BIG_TEXT) ?: extras.getCharSequence(Notification.EXTRA_TEXT)
+            else null
+            NoticeContent.clean(mode,title,body)
+        }.getOrNull()
+    }
+
     /** On a foreground, per-record button press only. Never read the body or inactive history. */
     internal fun selectedPublicTitle(record: NotificationDigest): String? {
         val key = record.localKey ?: return null
@@ -139,7 +179,9 @@ class HostNotificationListenerService : NotificationListenerService() {
     }
 
     override fun onNotificationRemoved(sbn: StatusBarNotification?) {
-        // A removal changes nothing here: the service never cancels, snoozes or replies, and
-        // a digest that was already shown stays until the user clears it.
+        // Keep a previously shown manual digest, but never transmit a removed notification's text.
+        if (sbn != null && sbn.user == android.os.Process.myUserHandle()) {
+            externalId(sbn)?.let { source?.cancelEvent(it) }
+        }
     }
 }

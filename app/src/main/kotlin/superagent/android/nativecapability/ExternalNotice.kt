@@ -9,11 +9,16 @@ internal data class ExternalNotice(val eventId: String, val packageName: String,
     fun isFresh(now: Long): Boolean = postedAt.toLongOrNull()?.let {
         postedAt.length == 13 && it in (now - 120_000L)..(now + 30_000L)
     } ?: false
-    fun signingInput(node: String, installation: String, key: String) =
-        frame("superagent.android.external-notification.v1", node, installation, key, eventId, packageName, postedAt)
-    fun wireBody(installationId: String, keyId: String, signature: String) = buildJsonObject {
+    fun signingInput(node: String, installation: String, key: String, content: NoticeContent? = null): String =
+        if (content == null) frame("superagent.android.external-notification.v1", node, installation, key, eventId, packageName, postedAt)
+        else frame("superagent.android.external-notification.v2", node, installation, key, eventId, packageName, postedAt,
+            content.mode.wire, content.title, content.body)
+    fun wireBody(installationId: String, keyId: String, signature: String, content: NoticeContent? = null) = buildJsonObject {
         put("installationId", installationId); put("keyId", keyId); put("eventId", eventId)
         put("packageName", packageName); put("postedAt", postedAt); put("signature", signature)
+        if (content != null) {
+            put("contentMode", content.mode.wire); put("title", content.title); put("body", content.body)
+        }
     }
     companion object {
         private val pkg = Regex("[A-Za-z][A-Za-z0-9_]*(?:\\.[A-Za-z][A-Za-z0-9_]*)+")

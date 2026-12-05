@@ -2,6 +2,9 @@ package superagent.android.nativecapability
 
 import android.content.Context
 import android.os.SystemClock
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -35,21 +38,27 @@ internal class NoticeGrants(context: Context) {
     fun recipientMatches(scope: String, enroll: NodeEnrollment, ins: MemoryInstallation) = scopeOf(enroll.meta,ins) == scope
     fun selected(scope: String?): Set<String> = if (scope == null || prefs.getString("scope",null) != scope)
         emptySet() else prefs.all.keys.filterTo(mutableSetOf()) { it.startsWith("app:") }.map { it.removePrefix("app:") }.toSet()
-    fun version(scope: String, pkg: String): String? = if (prefs.getString("scope",null) == scope)
-        prefs.getString("app:$pkg", null) else null
+
+    fun grant(scope: String?, pkg: String): NoticeGrant? = if (scope != null && prefs.getString("scope",null) == scope)
+        NoticeGrant.parse(prefs.getString("app:$pkg", null)) else null
+    fun modes(scope: String?): Map<String,NoticeMode> = selected(scope).mapNotNull { pkg ->
+        grant(scope,pkg)?.mode?.let { pkg to it }
+    }.toMap()
     fun hasAnyFor(pkg: String): Boolean = prefs.contains("app:$pkg")
     fun forgetAll() {
         prefs.edit().clear().commit()
         HostNotificationListenerState.service?.cancelExternal(null)
     }
-    fun change(expected: String?, pkg: String, enable: Boolean): Boolean {
+    fun change(expected: String?, pkg: String, mode: NoticeMode): Boolean {
+        val enable = mode != NoticeMode.Off
         if (expected == null || scope() != expected || pkg == app.packageName ||
             (enable && !PhoneSources(app).listenerAllowed())) return false
         val edit = prefs.edit()
         if (prefs.getString("scope",null) != expected) edit.clear()
-        if (enable) edit.putString("app:$pkg", "${System.currentTimeMillis()}:${UUID.randomUUID()}") else edit.remove("app:$pkg")
+        if (enable) edit.putString("app:$pkg", NoticeGrant(System.currentTimeMillis(),UUID.randomUUID().toString(),mode).encode())
+        else edit.remove("app:$pkg")
         val result = edit.putString("scope", expected).commit()
-        if (!enable) HostNotificationListenerState.service?.cancelExternal(pkg)
+        HostNotificationListenerState.service?.cancelExternal(pkg)
         return result
     }
 }
@@ -64,6 +73,8 @@ internal class ExternalNoticeSource(context: Context) : AutoCloseable {
     @Volatile private var closed = false
     private var inFlight: okhttp3.Call? = null
     private var activePackage: String? = null
+    private var activeContentEvent: String? = null
+    fun cancelEvent(id: String) { synchronized(guard) { if (activeContentEvent == id) inFlight?.cancel() } }
     fun cancelPackage(pkg: String?) { synchronized(guard) { if (pkg == null || pkg == activePackage) inFlight?.cancel() } }
 
     /** Called for live events only. Never called when populating local snapshot history on listener reconnect. */
@@ -71,26 +82,24 @@ internal class ExternalNoticeSource(context: Context) : AutoCloseable {
         if (closed || !grants.hasAnyFor(pkg) || summary || pkg == app.packageName) return
         val notice = ExternalNotice.create(pkg, app.packageName, rawKey, at, summary) ?: return
         val scope = grants.scope() ?: return
-        val version = grants.version(scope, pkg) ?: return
-        val allowedSince = version.substringBefore(':').toLongOrNull() ?: return
-        if (at < allowedSince) return
+        val grant = grants.grant(scope, pkg) ?: return
+        if (at < grant.since) return
         if (!rate.take(SystemClock.elapsedRealtime())) return
         queue.execute {
             val allowed = { !closed && notice.isFresh(System.currentTimeMillis()) && HostNotificationListenerState.status == NotificationListenerStatus.CONNECTED &&
-                grants.scope() == scope && grants.version(scope,pkg) == version && PhoneSources(app).listenerAllowed() }
-            runCatching { deliverNotice(allowed, { post(scope, notice, allowed) }, Thread::sleep) }
+                grants.scope() == scope && grants.grant(scope,pkg) == grant && PhoneSources(app).listenerAllowed() }
+            val latest = LatestNoticePolicy()
+            runCatching { deliverNotice(allowed, { post(scope, notice, grant.mode, latest, allowed) }, Thread::sleep) }
         }
     }
 
-    private fun post(scope: String, notice: ExternalNotice, allowed: () -> Boolean): Int {
+    private fun post(scope: String, notice: ExternalNotice, mode: NoticeMode, latest: LatestNoticePolicy, allowed: () -> Boolean): Int {
         val enroll = NodeCredentialStore(app).read() ?: return 403
         val ins = MemoryInstallationStore.open(app).read() ?: return 403
         if (!grants.recipientMatches(scope,enroll,ins)) return 403
         val fingerprint = enroll.tlsFingerprint ?: return 403
         val signer = MemoryStatementSigner()
         if (signer.keyId() != ins.keyId) return 403
-        val sig = signer.sign(notice.signingInput(enroll.nodeId, ins.installationId, ins.keyId))
-        val body = notice.wireBody(ins.installationId,ins.keyId,MemoryBase64Url.encode(sig)).toString()
         val config = NodeConnectionConfig(enroll.endpoint,enroll.nodeId,enroll.credential,fingerprint)
         val url = NodeUrls.base(config).newBuilder().addPathSegment("v1").addPathSegment("nodes")
             .addPathSegment(enroll.nodeId).addPathSegment("external-notifications").build()
@@ -103,14 +112,45 @@ internal class ExternalNoticeSource(context: Context) : AutoCloseable {
                 chain.proceed(chain.request())
             }.build()
         try {
-            val request = Request.Builder().url(url).header("Authorization","Bearer "+enroll.credential)
-                .header("Cache-Control","no-store").post(body.toRequestBody("application/json".toMediaType())).build()
-            val call = client.newCall(request)
-            synchronized(guard) { if (!allowed()) return 403; inFlight = call; activePackage = notice.packageName }
-            return call.execute().use { it.code }
+            fun authenticated(target: okhttp3.HttpUrl) = Request.Builder().url(target)
+                .header("Authorization","Bearer "+enroll.credential).header("Cache-Control","no-store")
+            fun send(request: Request, content: Boolean, handle: (okhttp3.Response) -> Int): Int {
+                val call = client.newCall(request)
+                synchronized(guard) {
+                    if (!allowed()) return 403
+                    inFlight = call
+                    activePackage = notice.packageName
+                    activeContentEvent = notice.eventId.takeIf { content }
+                }
+                if (content && HostNotificationListenerState.service?.activeExternalNotice(notice) == null) return 403
+                return call.execute().use(handle)
+            }
+            var policy: NoticeMode? = null
+            val policyStatus = send(authenticated(url.newBuilder().addPathSegment("policy")
+                .addQueryParameter("packageName",notice.packageName).build()).build(), false) {
+                // Compatibility with an immediately preceding real-source build: never v2 if it lacks this route.
+                policy = if (it.code == 404) NoticeMode.Metadata else if (it.isSuccessful) {
+                    val text = it.peekBody(1025).string().takeIf { text -> text.length <= 1024 }
+                    val parsed = text?.let { text -> runCatching { Json.parseToJsonElement(text) as? JsonObject }.getOrNull() }
+                    val value = parsed?.get("contentMode") as? JsonPrimitive
+                    NoticeMode.ofWire(value?.takeIf { value -> value.isString }?.content)
+                } else null
+                it.code
+            }
+            val serverMode = policy ?: return if (policyStatus == 429 || policyStatus in 500..599) policyStatus else 403
+            val limit = latest.limit(serverMode) ?: return 403
+            if (!allowed()) return 403
+            val permitted = mode.intersect(limit)
+            val content = if (permitted >= NoticeMode.Title)
+                HostNotificationListenerState.service?.externalPublicContent(notice,permitted) else null
+            if (!allowed()) return 403
+            val sig = signer.sign(notice.signingInput(enroll.nodeId, ins.installationId, ins.keyId,content))
+            val body = notice.wireBody(ins.installationId,ins.keyId,MemoryBase64Url.encode(sig),content).toString()
+            val request = authenticated(url).post(body.toRequestBody("application/json".toMediaType())).build()
+            return send(request,content != null) { it.code }
         } catch (_: IOException) { return 0 }
         finally {
-            synchronized(guard) { inFlight = null; activePackage = null }
+            synchronized(guard) { inFlight = null; activePackage = null; activeContentEvent = null }
             client.connectionPool.evictAll()
             client.dispatcher.executorService.shutdown()
         }
